@@ -2,6 +2,7 @@ package api
 
 import (
 	"archive/zip"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -13,10 +14,11 @@ import (
 	"time"
 
 	"github.com/dbaseqp/Quotient/engine/db"
+	"gorm.io/gorm"
 )
 
 func (a *API) CreateSubmission(w http.ResponseWriter, r *http.Request) {
-	// Judge the submission by when it arrived, not when a large upload finished.
+	// Keep the handler start time for both eligibility checks.
 	receivedAt := time.Now()
 	temp, err := strconv.ParseUint(r.PathValue("id"), 10, 32)
 	if err != nil {
@@ -32,8 +34,13 @@ func (a *API) CreateSubmission(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !a.checkSubmissionWindow(w, r, injectID, receivedAt) {
+		return
+	}
+
+	defer removeUploadTemps(r)
 	r.Body = http.MaxBytesReader(w, r.Body, 50<<20) // 50 MB
-	err = r.ParseMultipartForm(50 << 20)
+	err = r.ParseMultipartForm(multipartFileMemory)
 	if err != nil {
 		WriteJSON(w, http.StatusBadRequest, map[string]any{"error": "Error parsing the form"})
 		return
@@ -59,26 +66,10 @@ func (a *API) CreateSubmission(w http.ResponseWriter, r *http.Request) {
 		SubmissionFileName: fileHeader.Filename,
 	}
 
-	injects, err := a.eng.DB.GetInjects()
-	if err != nil {
-		WriteJSON(w, http.StatusInternalServerError, map[string]any{"error": "Error retrieving the injects"})
+	// The schedule can change during a slow upload; the arrival time cannot.
+	if !a.checkSubmissionWindow(w, r, injectID, receivedAt) {
 		return
 	}
-
-	idx := slices.IndexFunc(injects, func(i db.InjectSchema) bool { return i.ID == injectID })
-	roles := CallerRoles(r.Context())
-	// An inject a team cannot see yet (GetInjects hides it) does not exist for it.
-	if idx < 0 || (!slices.Contains(roles, "admin") && !slices.Contains(roles, "inject") && receivedAt.Before(injects[idx].OpenTime)) {
-		WriteJSON(w, http.StatusNotFound, map[string]any{"error": "Inject not found"})
-		return
-	}
-	inject := injects[idx]
-
-	if submission.SubmissionTime.After(inject.CloseTime) {
-		WriteJSON(w, http.StatusBadRequest, map[string]any{"error": "Inject is closed"})
-		return
-	}
-
 	submission, err = a.eng.DB.CreateSubmission(submission)
 	if err != nil {
 		WriteJSON(w, http.StatusInternalServerError, map[string]any{"error": "Error creating the submission"})
@@ -107,6 +98,28 @@ func (a *API) CreateSubmission(w http.ResponseWriter, r *http.Request) {
 	}
 
 	WriteJSON(w, http.StatusCreated, map[string]any{"message": "Inject submitted successfully"})
+}
+
+func (a *API) checkSubmissionWindow(w http.ResponseWriter, r *http.Request, injectID uint, receivedAt time.Time) bool {
+	if injectID == 0 {
+		WriteJSON(w, http.StatusNotFound, map[string]any{"error": "Inject not found"})
+		return false
+	}
+	inject, err := a.eng.DB.GetInjectByID(injectID)
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		WriteInternalError(w, r, "Error retrieving the inject", err)
+		return false
+	}
+	roles := CallerRoles(r.Context())
+	if err != nil || (!slices.Contains(roles, "admin") && !slices.Contains(roles, "inject") && receivedAt.Before(inject.OpenTime)) {
+		WriteJSON(w, http.StatusNotFound, map[string]any{"error": "Inject not found"})
+		return false
+	}
+	if receivedAt.After(inject.CloseTime) {
+		WriteJSON(w, http.StatusBadRequest, map[string]any{"error": "Inject is closed"})
+		return false
+	}
+	return true
 }
 
 func (a *API) DownloadSubmissionFile(w http.ResponseWriter, r *http.Request) {

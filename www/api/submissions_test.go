@@ -40,7 +40,7 @@ func submissionRequest(t *testing.T, team db.TeamSchema, injectID uint, mid io.R
 	mw := multipart.NewWriter(&body)
 	fw, err := mw.CreateFormFile("file", "report.pdf")
 	require.NoError(t, err)
-	_, err = fw.Write(bytes.Repeat([]byte("x"), 64<<10))
+	_, err = fw.Write(bytes.Repeat([]byte("x"), 2<<20))
 	require.NoError(t, err)
 	require.NoError(t, mw.Close())
 	raw := body.Bytes()
@@ -69,6 +69,8 @@ func (s *slowReader) Read([]byte) (int, error) {
 // finishes after it.
 func TestCreateSubmissionTimedByArrival(t *testing.T) {
 	a, team := submissionAPI(t)
+	uploadTemps := t.TempDir()
+	t.Setenv("TMPDIR", uploadTemps)
 	now := time.Now()
 	inject, err := a.eng.DB.CreateInject(db.InjectSchema{
 		Title: "Closing soon", Description: "d",
@@ -77,12 +79,59 @@ func TestCreateSubmissionTimedByArrival(t *testing.T) {
 	require.NoError(t, err)
 
 	rec := httptest.NewRecorder()
-	a.CreateSubmission(rec, submissionRequest(t, team, inject.ID, &slowReader{}))
-	assert.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	req := submissionRequest(t, team, inject.ID, &slowReader{})
+	a.CreateSubmission(rec, req)
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	tempFiles, err := os.ReadDir(uploadTemps)
+	require.NoError(t, err)
+	require.Empty(t, tempFiles, "the handler must remove spooled upload files")
+	submitted, err := a.eng.DB.GetSubmissionsForInject(inject.ID)
+	require.NoError(t, err)
+	require.Len(t, submitted, 1)
+	stored, err := os.ReadFile(fmt.Sprintf("submissions/%d/%d/%d/report.pdf", inject.ID, team.ID, submitted[0].Version))
+	require.NoError(t, err)
+	require.Equal(t, bytes.Repeat([]byte("x"), 2<<20), stored)
 }
 
-// A team cannot submit to an inject that has not opened yet (GetInjects hides
-// it), nor to one that does not exist.
+type onSubmissionRead func()
+
+func (f onSubmissionRead) Read([]byte) (int, error) {
+	f()
+	return 0, io.EOF
+}
+
+func TestSubmissionUsesUpdatedSchedule(t *testing.T) {
+	a, team := submissionAPI(t)
+	now := time.Now()
+	inject, err := a.eng.DB.CreateInject(db.InjectSchema{
+		Title: "Moved close time", Description: "d",
+		OpenTime: now.Add(-time.Hour), DueTime: now.Add(time.Hour), CloseTime: now.Add(time.Hour),
+	})
+	require.NoError(t, err)
+	req := submissionRequest(t, team, inject.ID, onSubmissionRead(func() {
+		inject.CloseTime = now.Add(-time.Minute)
+		_, err := a.eng.DB.UpdateInject(inject)
+		require.NoError(t, err)
+	}))
+	rec := httptest.NewRecorder()
+	a.CreateSubmission(rec, req)
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	require.Contains(t, rec.Body.String(), "Inject is closed")
+	submitted, err := a.eng.DB.GetSubmissionsForInject(inject.ID)
+	require.NoError(t, err)
+	require.Empty(t, submitted)
+}
+
+type submissionBodySpy struct {
+	io.ReadCloser
+	read bool
+}
+
+func (s *submissionBodySpy) Read(p []byte) (int, error) {
+	s.read = true
+	return s.ReadCloser.Read(p)
+}
+
 func TestCreateSubmissionRejectsUnopenedAndUnknownInjects(t *testing.T) {
 	a, team := submissionAPI(t)
 	now := time.Now()
@@ -94,8 +143,13 @@ func TestCreateSubmissionRejectsUnopenedAndUnknownInjects(t *testing.T) {
 
 	for _, id := range []uint{inject.ID, inject.ID + 1000} {
 		rec := httptest.NewRecorder()
-		a.CreateSubmission(rec, submissionRequest(t, team, id, nil))
+		req := submissionRequest(t, team, id, nil)
+		body := &submissionBodySpy{ReadCloser: req.Body}
+		defer body.Close()
+		req.Body = body
+		a.CreateSubmission(rec, req)
 		assert.Equal(t, http.StatusNotFound, rec.Code, "inject %d: %s", id, rec.Body.String())
+		assert.False(t, body.read, "ineligible submission must not be parsed")
 	}
 	subs, err := a.eng.DB.GetSubmissionsForInject(inject.ID)
 	require.NoError(t, err)

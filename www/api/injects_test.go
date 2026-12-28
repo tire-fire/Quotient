@@ -8,6 +8,8 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -29,6 +31,66 @@ func newInjectTestAPI(t *testing.T) (*API, *testutil.PostgresContainer) {
 	pg.ResetCompetitionState(t)
 	eng := engine.NewTestEngine(t, rdb, pg, 3)
 	return NewAPI(eng.Config, eng), pg
+}
+
+func TestManualInjectPreservesSpooledAttachments(t *testing.T) {
+	a, pg := newInjectTestAPI(t)
+	require.NoError(t, os.Mkdir("config", 0750))
+	uploadTemps := t.TempDir()
+	t.Setenv("TMPDIR", uploadTemps)
+	contents := bytes.Repeat([]byte("x"), 2<<20)
+	makeUpload := func(fields map[string]string, filename string) *http.Request {
+		t.Helper()
+		var body bytes.Buffer
+		mw := multipart.NewWriter(&body)
+		for name, value := range fields {
+			require.NoError(t, mw.WriteField(name, value))
+		}
+		file, err := mw.CreateFormFile("files", filename)
+		require.NoError(t, err)
+		_, err = file.Write(contents)
+		require.NoError(t, err)
+		require.NoError(t, mw.Close())
+		req := httptest.NewRequest(http.MethodPost, "/api/injects", &body)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		return req
+	}
+
+	now := time.Now()
+	title := fmt.Sprintf("Attachment test %d", now.UnixNano())
+	req := makeUpload(map[string]string{
+		"title": title, "description": "file upload",
+		"open-time":  now.Add(-time.Hour).Format(time.RFC3339),
+		"due-time":   now.Add(time.Hour).Format(time.RFC3339),
+		"close-time": now.Add(2 * time.Hour).Format(time.RFC3339),
+	}, "original.pdf")
+	rec := httptest.NewRecorder()
+	a.CreateInject(rec, req)
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	injects, err := pg.DB.GetInjects()
+	require.NoError(t, err)
+	var id uint
+	for _, inject := range injects {
+		if inject.Title == title {
+			id = inject.ID
+			break
+		}
+	}
+	require.NotZero(t, id)
+
+	req = makeUpload(map[string]string{"keep-files": "original.pdf"}, "added.pdf")
+	req.SetPathValue("id", fmt.Sprint(id))
+	rec = httptest.NewRecorder()
+	a.UpdateInject(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	for _, name := range []string{"original.pdf", "added.pdf"} {
+		stored, err := os.ReadFile(filepath.Join("config", "injects", fmt.Sprint(id), name))
+		require.NoError(t, err)
+		require.Equal(t, contents, stored)
+	}
+	tempFiles, err := os.ReadDir(uploadTemps)
+	require.NoError(t, err)
+	require.Empty(t, tempFiles)
 }
 
 func visibleInjectIDs(t *testing.T, a *API, team db.TeamSchema) []uint {

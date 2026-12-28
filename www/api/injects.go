@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"mime/multipart"
 	"net/http"
 	"os"
 	"path"
@@ -134,9 +135,35 @@ func (a *API) DownloadInjectFile(w http.ResponseWriter, r *http.Request) {
 	http.ServeContent(w, r, fileName, fileInfo.ModTime(), file)
 }
 
+// File contents spill to disk past this combined threshold. Non-file fields have a separate stdlib allowance.
+const multipartFileMemory = 1 << 20
+
+func removeUploadTemps(r *http.Request) {
+	// The authenticated handler parses a request copy, which net/http cannot clean up.
+	if r.MultipartForm != nil {
+		_ = r.MultipartForm.RemoveAll()
+	}
+}
+
+func saveInjectAttachment(dir string, header *multipart.FileHeader) error {
+	src, err := header.Open()
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+
+	dst, err := SafeCreate(dir, header.Filename)
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(dst, src)
+	return errors.Join(copyErr, dst.Close())
+}
+
 func (a *API) CreateInject(w http.ResponseWriter, r *http.Request) {
+	defer removeUploadTemps(r)
 	r.Body = http.MaxBytesReader(w, r.Body, 10<<20)
-	if err := r.ParseMultipartForm(10 << 20); err != nil {
+	if err := r.ParseMultipartForm(multipartFileMemory); err != nil {
 		WriteJSON(w, http.StatusBadRequest, map[string]any{"error": "Failed to parse multipart form"})
 		return
 	}
@@ -212,24 +239,8 @@ func (a *API) CreateInject(w http.ResponseWriter, r *http.Request) {
 
 	uploadDir := filepath.Join("config", subDir)
 	for _, fileHeader := range files {
-		file, err := fileHeader.Open()
-		if err != nil {
-			WriteJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to open file"})
-			return
-		}
-		// nolint:errcheck
-		defer file.Close()
-
-		dst, err := SafeCreate(uploadDir, fileHeader.Filename)
-		if err != nil {
-			WriteJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to create file on disk"})
-			return
-		}
-		// nolint:errcheck
-		defer dst.Close()
-
-		if _, err := io.Copy(dst, file); err != nil {
-			WriteJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to save file on disk"})
+		if err := saveInjectAttachment(uploadDir, fileHeader); err != nil {
+			WriteInternalError(w, r, "Failed to save file on disk", err)
 			return
 		}
 	}
@@ -238,8 +249,9 @@ func (a *API) CreateInject(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) UpdateInject(w http.ResponseWriter, r *http.Request) {
+	defer removeUploadTemps(r)
 	r.Body = http.MaxBytesReader(w, r.Body, 10<<20)
-	if err := r.ParseMultipartForm(10 << 20); err != nil {
+	if err := r.ParseMultipartForm(multipartFileMemory); err != nil {
 		WriteJSON(w, http.StatusBadRequest, map[string]any{"error": "Failed to parse multipart form"})
 		return
 	}
@@ -371,24 +383,8 @@ func (a *API) UpdateInject(w http.ResponseWriter, r *http.Request) {
 		inject.InjectFileNames = append(inject.InjectFileNames, filenames...)
 
 		for _, fileHeader := range files {
-			file, err := fileHeader.Open()
-			if err != nil {
-				WriteJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to open file"})
-				return
-			}
-			// nolint:errcheck
-			defer file.Close()
-
-			dst, err := SafeCreate(uploadDir, fileHeader.Filename)
-			if err != nil {
-				WriteJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to create file on disk"})
-				return
-			}
-			// nolint:errcheck
-			defer dst.Close()
-
-			if _, err := io.Copy(dst, file); err != nil {
-				WriteJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to save file on disk"})
+			if err := saveInjectAttachment(uploadDir, fileHeader); err != nil {
+				WriteInternalError(w, r, "Failed to save file on disk", err)
 				return
 			}
 		}

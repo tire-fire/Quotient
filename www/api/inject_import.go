@@ -2,7 +2,6 @@ package api
 
 import (
 	"archive/zip"
-	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -10,7 +9,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 
@@ -39,9 +37,9 @@ type injectImportManifest struct {
 	Inject []injectImportDefinition
 }
 
-type preparedInject struct {
-	Schema db.InjectSchema
-	Files  map[string][]byte
+type preparedInjectImport struct {
+	schemas []db.InjectSchema
+	files   map[string]*zip.File
 }
 
 type injectImportPreview struct {
@@ -53,8 +51,9 @@ type injectImportPreview struct {
 }
 
 func (a *API) ImportInjects(w http.ResponseWriter, r *http.Request) {
+	defer removeUploadTemps(r)
 	r.Body = http.MaxBytesReader(w, r.Body, maxInjectBundleSize)
-	if err := r.ParseMultipartForm(maxInjectBundleSize); err != nil {
+	if err := r.ParseMultipartForm(multipartFileMemory); err != nil {
 		WriteJSON(w, http.StatusBadRequest, map[string]any{"error": "The import bundle is invalid or exceeds 100 MB"})
 		return
 	}
@@ -91,25 +90,20 @@ func (a *API) ImportInjects(w http.ResponseWriter, r *http.Request) {
 		WriteJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to check existing injects"})
 		return
 	}
-	existingTitles := make(map[string]struct{}, len(existing))
-	for _, inject := range existing {
-		existingTitles[inject.Title] = struct{}{}
-	}
-
-	prepared, err := prepareInjectImport(archive, anchor, existingTitles)
+	prepared, err := prepareInjectImport(archive, anchor, existing)
 	if err != nil {
 		WriteJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
 
-	preview := make([]injectImportPreview, len(prepared))
-	for i := range prepared {
+	preview := make([]injectImportPreview, len(prepared.schemas))
+	for i, schema := range prepared.schemas {
 		preview[i] = injectImportPreview{
-			Title:     prepared[i].Schema.Title,
-			OpenTime:  prepared[i].Schema.OpenTime,
-			DueTime:   prepared[i].Schema.DueTime,
-			CloseTime: prepared[i].Schema.CloseTime,
-			Files:     prepared[i].Schema.InjectFileNames,
+			Title:     schema.Title,
+			OpenTime:  schema.OpenTime,
+			DueTime:   schema.DueTime,
+			CloseTime: schema.CloseTime,
+			Files:     schema.InjectFileNames,
 		}
 	}
 
@@ -122,8 +116,7 @@ func (a *API) ImportInjects(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	created, err := a.createImportedInjects(prepared)
-	if err != nil {
+	if err := a.createImportedInjects(prepared); err != nil {
 		if errors.Is(err, gorm.ErrDuplicatedKey) {
 			WriteJSON(w, http.StatusConflict, map[string]any{"error": "An inject title already exists"})
 			return
@@ -146,15 +139,15 @@ func (a *API) ImportInjects(w http.ResponseWriter, r *http.Request) {
 		}
 		anchor = *latestStart
 		anchorSource = "actual"
-		for i := range preview {
-			preview[i].OpenTime = anchor.Add(time.Duration(*prepared[i].Schema.OpenOffset) * time.Second)
-			preview[i].DueTime = anchor.Add(time.Duration(*prepared[i].Schema.DueOffset) * time.Second)
-			preview[i].CloseTime = anchor.Add(time.Duration(*prepared[i].Schema.CloseOffset) * time.Second)
+		for i, schema := range prepared.schemas {
+			preview[i].OpenTime = anchor.Add(time.Duration(*schema.OpenOffset) * time.Second)
+			preview[i].DueTime = anchor.Add(time.Duration(*schema.DueOffset) * time.Second)
+			preview[i].CloseTime = anchor.Add(time.Duration(*schema.CloseOffset) * time.Second)
 		}
 	}
 
 	WriteJSON(w, http.StatusCreated, map[string]any{
-		"message":       fmt.Sprintf("Imported %d injects", len(created)),
+		"message":       fmt.Sprintf("Imported %d injects", len(prepared.schemas)),
 		"anchor":        anchor,
 		"anchor_source": anchorSource,
 		"injects":       preview,
@@ -175,13 +168,13 @@ func (a *API) injectScheduleAnchor() (time.Time, string, error) {
 	return time.Time{}, "", errors.New("a competition start is required for inject imports: set one on /admin/engine or with InjectSettings.CompetitionStartTime and CompetitionTimezone in event.conf")
 }
 
-func prepareInjectImport(archive *zip.Reader, anchor time.Time, existingTitles map[string]struct{}) ([]preparedInject, error) {
+func prepareInjectImport(archive *zip.Reader, anchor time.Time, existing []db.InjectSchema) (*preparedInjectImport, error) {
 	if len(archive.File) > maxInjectArchiveFiles {
 		return nil, fmt.Errorf("import bundle contains more than %d files", maxInjectArchiveFiles)
 	}
 
-	archiveFiles := make(map[string][]byte)
-	var expandedSize uint64
+	archiveFiles := make(map[string]*zip.File, len(archive.File))
+	remaining := uint64(maxInjectExpandedSize)
 	for _, archivedFile := range archive.File {
 		if archivedFile.FileInfo().IsDir() || strings.HasPrefix(archivedFile.Name, "__MACOSX/") {
 			continue
@@ -190,27 +183,60 @@ func prepareInjectImport(archive *zip.Reader, anchor time.Time, existingTitles m
 		if cleanName != archivedFile.Name || path.IsAbs(cleanName) || strings.Contains(cleanName, "/") || cleanName == "." {
 			return nil, fmt.Errorf("archive files must be in the ZIP root: %q", archivedFile.Name)
 		}
-		expandedSize += archivedFile.UncompressedSize64
-		if expandedSize > maxInjectExpandedSize {
+		if archivedFile.UncompressedSize64 > remaining {
 			return nil, errors.New("expanded import bundle exceeds 250 MB")
 		}
-		remaining := uint64(maxInjectExpandedSize) - (expandedSize - archivedFile.UncompressedSize64)
-		contents, err := readZipFile(archivedFile, remaining)
-		if err != nil {
-			return nil, fmt.Errorf("failed to read %q: %w", cleanName, err)
-		}
+		remaining -= archivedFile.UncompressedSize64
 		if _, exists := archiveFiles[cleanName]; exists {
 			return nil, fmt.Errorf("duplicate archive file %q", cleanName)
 		}
-		archiveFiles[cleanName] = contents
+		if cleanName != injectManifestFileName {
+			// Read through EOF so archive/zip can validate unlisted files too.
+			if err := copyInjectArchiveFile(io.Discard, archivedFile); err != nil {
+				return nil, fmt.Errorf("failed to read %q: %w", cleanName, err)
+			}
+		}
+		archiveFiles[cleanName] = archivedFile
 	}
 
-	manifestBytes, ok := archiveFiles[injectManifestFileName]
+	manifestFile, ok := archiveFiles[injectManifestFileName]
 	if !ok {
 		return nil, fmt.Errorf("%s is required in the ZIP root", injectManifestFileName)
 	}
+	definitions, err := readInjectManifest(manifestFile)
+	if err != nil {
+		return nil, err
+	}
+
+	titles := make(map[string]struct{}, len(existing)+len(definitions))
+	for _, inject := range existing {
+		titles[inject.Title] = struct{}{}
+	}
+
+	prepared := &preparedInjectImport{
+		schemas: make([]db.InjectSchema, 0, len(definitions)),
+		files:   archiveFiles,
+	}
+	for i, definition := range definitions {
+		entry, err := prepareInjectDefinition(definition, anchor, archiveFiles, titles)
+		if err != nil {
+			return nil, fmt.Errorf("inject %d: %w", i+1, err)
+		}
+		titles[entry.Title] = struct{}{}
+		prepared.schemas = append(prepared.schemas, entry)
+	}
+	return prepared, nil
+}
+
+func readInjectManifest(file *zip.File) ([]injectImportDefinition, error) {
+	reader, err := file.Open()
+	if err != nil {
+		return nil, fmt.Errorf("failed to read %q: %w", file.Name, err)
+	}
+	// nolint:errcheck
+	defer reader.Close()
 	var manifest injectImportManifest
-	metadata, err := toml.Decode(string(manifestBytes), &manifest)
+	metadata, err := toml.NewDecoder(reader).Decode(&manifest)
 	if err != nil {
 		return nil, fmt.Errorf("invalid %s: %w", injectManifestFileName, err)
 	}
@@ -220,31 +246,16 @@ func prepareInjectImport(archive *zip.Reader, anchor time.Time, existingTitles m
 	if len(manifest.Inject) == 0 {
 		return nil, errors.New("injects.toml must contain at least one [[Inject]] entry")
 	}
-
-	titles := make(map[string]struct{}, len(existingTitles)+len(manifest.Inject))
-	for title := range existingTitles {
-		titles[title] = struct{}{}
-	}
-
-	prepared := make([]preparedInject, 0, len(manifest.Inject))
-	for i, definition := range manifest.Inject {
-		entry, err := prepareInjectDefinition(definition, anchor, archiveFiles, titles)
-		if err != nil {
-			return nil, fmt.Errorf("inject %d: %w", i+1, err)
-		}
-		titles[entry.Schema.Title] = struct{}{}
-		prepared = append(prepared, entry)
-	}
-	return prepared, nil
+	return manifest.Inject, nil
 }
 
-func prepareInjectDefinition(definition injectImportDefinition, anchor time.Time, archiveFiles map[string][]byte, titles map[string]struct{}) (preparedInject, error) {
+func prepareInjectDefinition(definition injectImportDefinition, anchor time.Time, archiveFiles map[string]*zip.File, titles map[string]struct{}) (db.InjectSchema, error) {
 	definition.Title = strings.TrimSpace(definition.Title)
 	if definition.Title == "" {
-		return preparedInject{}, errors.New("title is required")
+		return db.InjectSchema{}, errors.New("title is required")
 	}
 	if _, exists := titles[definition.Title]; exists {
-		return preparedInject{}, fmt.Errorf("inject title %q already exists or is duplicated", definition.Title)
+		return db.InjectSchema{}, fmt.Errorf("inject title %q already exists or is duplicated", definition.Title)
 	}
 	if definition.Description == "" {
 		definition.Description = "See attached files."
@@ -252,11 +263,11 @@ func prepareInjectDefinition(definition injectImportDefinition, anchor time.Time
 
 	openAfter, err := parseInjectOffset("OpenAfter", definition.OpenAfter, true)
 	if err != nil {
-		return preparedInject{}, err
+		return db.InjectSchema{}, err
 	}
 	dueAfter, err := parseInjectOffset("DueAfter", definition.DueAfter, true)
 	if err != nil {
-		return preparedInject{}, err
+		return db.InjectSchema{}, err
 	}
 	closeValue := definition.CloseAfter
 	if closeValue == "" {
@@ -264,48 +275,42 @@ func prepareInjectDefinition(definition injectImportDefinition, anchor time.Time
 	}
 	closeAfter, err := parseInjectOffset("CloseAfter", closeValue, true)
 	if err != nil {
-		return preparedInject{}, err
+		return db.InjectSchema{}, err
 	}
 	if openAfter > dueAfter {
-		return preparedInject{}, errors.New("OpenAfter must be before or equal to DueAfter")
+		return db.InjectSchema{}, errors.New("OpenAfter must be before or equal to DueAfter")
 	}
 	if dueAfter > closeAfter {
-		return preparedInject{}, errors.New("DueAfter must be before or equal to CloseAfter")
+		return db.InjectSchema{}, errors.New("DueAfter must be before or equal to CloseAfter")
 	}
 
-	files := make(map[string][]byte, len(definition.Files))
-	seenFiles := make(map[string]struct{}, len(definition.Files))
+	seenFiles := make(map[string]struct{}, min(len(definition.Files), len(archiveFiles)))
 	for _, fileName := range definition.Files {
 		if fileName == "" || filepath.Base(fileName) != fileName || strings.Contains(fileName, "\\") || fileName == injectManifestFileName {
-			return preparedInject{}, fmt.Errorf("invalid attachment name %q", fileName)
+			return db.InjectSchema{}, fmt.Errorf("invalid attachment name %q", fileName)
 		}
 		if _, exists := seenFiles[fileName]; exists {
-			return preparedInject{}, fmt.Errorf("attachment %q is listed more than once", fileName)
+			return db.InjectSchema{}, fmt.Errorf("attachment %q is listed more than once", fileName)
 		}
-		contents, exists := archiveFiles[fileName]
-		if !exists {
-			return preparedInject{}, fmt.Errorf("attachment %q is missing from the ZIP", fileName)
+		if _, exists := archiveFiles[fileName]; !exists {
+			return db.InjectSchema{}, fmt.Errorf("attachment %q is missing from the ZIP", fileName)
 		}
 		seenFiles[fileName] = struct{}{}
-		files[fileName] = contents
 	}
 
 	openSeconds := int64(openAfter / time.Second)
 	dueSeconds := int64(dueAfter / time.Second)
 	closeSeconds := int64(closeAfter / time.Second)
-	return preparedInject{
-		Schema: db.InjectSchema{
-			Title:           definition.Title,
-			Description:     definition.Description,
-			OpenTime:        anchor.Add(openAfter),
-			DueTime:         anchor.Add(dueAfter),
-			CloseTime:       anchor.Add(closeAfter),
-			InjectFileNames: slices.Clone(definition.Files),
-			OpenOffset:      &openSeconds,
-			DueOffset:       &dueSeconds,
-			CloseOffset:     &closeSeconds,
-		},
-		Files: files,
+	return db.InjectSchema{
+		Title:           definition.Title,
+		Description:     definition.Description,
+		OpenTime:        anchor.Add(openAfter),
+		DueTime:         anchor.Add(dueAfter),
+		CloseTime:       anchor.Add(closeAfter),
+		InjectFileNames: definition.Files,
+		OpenOffset:      &openSeconds,
+		DueOffset:       &dueSeconds,
+		CloseOffset:     &closeSeconds,
 	}, nil
 }
 
@@ -326,64 +331,56 @@ func parseInjectOffset(field, value string, required bool) (time.Duration, error
 	return duration, nil
 }
 
-func readZipFile(file *zip.File, limit uint64) ([]byte, error) {
+func copyInjectArchiveFile(destination io.Writer, file *zip.File) error {
 	reader, err := file.Open()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	// nolint:errcheck
 	defer reader.Close()
-	contents, err := io.ReadAll(io.LimitReader(reader, int64(limit)+1)) // #nosec G115 -- overflow is extremely unlikely
-	if err != nil {
-		return nil, err
-	}
-	if uint64(len(contents)) > limit {
-		return nil, errors.New("expanded import bundle exceeds 250 MB")
-	}
-	return contents, nil
+	_, err = io.Copy(destination, reader)
+	return err
 }
 
-func (a *API) createImportedInjects(prepared []preparedInject) ([]db.InjectSchema, error) {
-	schemas := make([]db.InjectSchema, len(prepared))
-	for i := range prepared {
-		schemas[i] = prepared[i].Schema
-	}
-	created, err := a.eng.DB.CreateInjectBatch(schemas)
+func (a *API) createImportedInjects(prepared *preparedInjectImport) error {
+	created, err := a.eng.DB.CreateInjectBatch(prepared.schemas)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
-	createdIDs := make([]uint, len(created))
 	createdDirs := make([]string, 0, len(created))
 	cleanup := func() {
 		for _, dir := range createdDirs {
 			_ = os.RemoveAll(dir)
 		}
+		createdIDs := make([]uint, len(created))
+		for i, inject := range created {
+			createdIDs[i] = inject.ID
+		}
 		_ = a.eng.DB.DeleteInjectBatch(createdIDs)
 	}
 
-	for i, inject := range created {
-		createdIDs[i] = inject.ID
+	for _, inject := range created {
 		subDir := filepath.Join("injects", fmt.Sprintf("%d", inject.ID))
 		if err := SafeMkdirAll("config", subDir, 0750); err != nil {
 			cleanup()
-			return nil, err
+			return err
 		}
 		uploadDir := filepath.Join("config", subDir)
 		createdDirs = append(createdDirs, uploadDir)
-		for fileName, contents := range prepared[i].Files {
+		for _, fileName := range inject.InjectFileNames {
 			destination, err := SafeCreate(uploadDir, fileName)
 			if err != nil {
 				cleanup()
-				return nil, err
+				return err
 			}
-			_, copyErr := io.Copy(destination, bytes.NewReader(contents))
+			copyErr := copyInjectArchiveFile(destination, prepared.files[fileName])
 			closeErr := destination.Close()
 			if copyErr != nil || closeErr != nil {
 				cleanup()
-				return nil, errors.Join(copyErr, closeErr)
+				return errors.Join(copyErr, closeErr)
 			}
 		}
 	}
-	return created, nil
+	return nil
 }

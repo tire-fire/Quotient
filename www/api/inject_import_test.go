@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dbaseqp/Quotient/engine/db"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -34,20 +35,71 @@ func TestPrepareInjectImport(t *testing.T) {
 Title = "Executive Briefing"
 OpenAfter = "30m"
 DueAfter = "1h30m"
+Files = ["brief.pdf", "empty.txt"]
+
+[[Inject]]
+Title = "Follow-up"
+Description = "Review the briefing."
+OpenAfter = "1h30m"
+DueAfter = "2h"
+CloseAfter = "2h15m"
 Files = ["brief.pdf"]
 `,
 		"brief.pdf": "%PDF fixture",
+		"empty.txt": "",
+		"extra.txt": "unlisted but valid",
 	})
 
 	prepared, err := prepareInjectImport(archive, anchor, nil)
 	require.NoError(t, err)
-	require.Len(t, prepared, 1)
-	assert.Equal(t, "See attached files.", prepared[0].Schema.Description)
-	assert.Equal(t, anchor.Add(30*time.Minute), prepared[0].Schema.OpenTime)
-	assert.Equal(t, anchor.Add(90*time.Minute), prepared[0].Schema.DueTime)
-	assert.Equal(t, prepared[0].Schema.DueTime, prepared[0].Schema.CloseTime)
-	assert.Equal(t, int64(1800), *prepared[0].Schema.OpenOffset)
-	assert.Equal(t, []byte("%PDF fixture"), prepared[0].Files["brief.pdf"])
+	require.Len(t, prepared.schemas, 2)
+	briefing, followUp := prepared.schemas[0], prepared.schemas[1]
+	assert.Equal(t, "See attached files.", briefing.Description)
+	assert.Equal(t, anchor.Add(30*time.Minute), briefing.OpenTime)
+	assert.Equal(t, anchor.Add(90*time.Minute), briefing.DueTime)
+	assert.Equal(t, briefing.DueTime, briefing.CloseTime)
+	assert.Equal(t, int64(1800), *briefing.OpenOffset)
+	assert.Equal(t, "Review the briefing.", followUp.Description)
+	assert.Equal(t, anchor.Add(135*time.Minute), followUp.CloseTime)
+	assert.Equal(t, []string{"brief.pdf", "empty.txt"}, []string(briefing.InjectFileNames))
+	assert.Equal(t, []string{"brief.pdf"}, []string(followUp.InjectFileNames))
+
+	for _, inject := range prepared.schemas {
+		for _, name := range inject.InjectFileNames {
+			var destination bytes.Buffer
+			require.NoError(t, copyInjectArchiveFile(&destination, prepared.files[name]))
+			if name == "brief.pdf" {
+				assert.Equal(t, "%PDF fixture", destination.String())
+			} else {
+				assert.Empty(t, destination.String())
+			}
+		}
+	}
+}
+
+func TestPrepareInjectImportRejectsChecksumErrors(t *testing.T) {
+	for _, name := range []string{"injects.toml", "brief.pdf", "unlisted.txt"} {
+		t.Run(name, func(t *testing.T) {
+			archive := makeInjectImportArchive(t, map[string]string{
+				"injects.toml": `[[Inject]]
+Title = "Briefing"
+OpenAfter = "0s"
+DueAfter = "1h"
+Files = ["brief.pdf"]`,
+				"brief.pdf":    "%PDF fixture",
+				"unlisted.txt": "unlisted fixture",
+			})
+			for _, file := range archive.File {
+				if file.Name == name {
+					file.CRC32 ^= 1
+					break
+				}
+			}
+			_, err := prepareInjectImport(archive, time.Now(), nil)
+			require.ErrorIs(t, err, zip.ErrChecksum)
+			assert.ErrorContains(t, err, name)
+		})
+	}
 }
 
 func TestPrepareInjectImportRejectsInvalidBundle(t *testing.T) {
@@ -55,7 +107,7 @@ func TestPrepareInjectImportRejectsInvalidBundle(t *testing.T) {
 		name     string
 		manifest string
 		files    map[string]string
-		existing map[string]struct{}
+		existing []db.InjectSchema
 		contains string
 	}{
 		{
@@ -81,7 +133,7 @@ DueAfter = "1h"`,
 Title = "Existing"
 OpenAfter = "0s"
 DueAfter = "1h"`,
-			existing: map[string]struct{}{"Existing": {}},
+			existing: []db.InjectSchema{{Title: "Existing"}},
 			contains: "already exists",
 		},
 		{
