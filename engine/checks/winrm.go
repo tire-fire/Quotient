@@ -3,10 +3,10 @@ package checks
 import (
 	"bytes"
 	"context"
+	"io"
 	"log/slog"
 	"math/rand"
 	"regexp"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -59,38 +59,36 @@ func (c WinRM) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan
 			return
 		}
 
-		// If any commands specified, run them; otherwise run a simple connectivity test
-		var powershellCmd string
 		if len(c.Command) > 0 {
 			r := c.Command[rand.Intn(len(c.Command))] // #nosec G404 -- non-crypto selection of command to test
-			powershellCmd = winrm.Powershell(r.Command)
-			bufOut := new(bytes.Buffer)
-			bufErr := new(bytes.Buffer)
-			_, err = client.RunWithContext(context.TODO(), powershellCmd, bufOut, bufErr)
-			output := bufOut.Bytes()
-			errString := bufErr.String()
+			var bufOut, bufErr bytes.Buffer
+			stdout := io.Discard
+			if r.Output != "" {
+				stdout = &bufOut
+			}
+			_, err = client.RunWithContext(context.TODO(), winrm.Powershell(r.Command), stdout, &bufErr)
 			if err != nil {
 				checkResult.Error = "failed with creds " + username + ":" + password
 				checkResult.Debug = err.Error()
 				response <- checkResult
 				return
-			} else if errString != "" {
+			} else if bufErr.Len() > 0 {
 				checkResult.Error = "command produced an error message"
-				checkResult.Debug = "error: " + errString
+				checkResult.Debug = "error: " + bufErr.String()
 				response <- checkResult
 				return
 			}
 			if r.Output != "" {
 				if r.UseRegex {
 					re := regexp.MustCompile(r.Output)
-					if !re.Match(output) {
+					if !re.Match(bufOut.Bytes()) {
 						checkResult.Error = "command output didn't match regex"
 						checkResult.Debug = "command output'" + r.Command + "' didn't match regex '" + r.Output
 						response <- checkResult
 						return
 					}
 				} else {
-					if strings.TrimSpace(string(output)) != r.Output {
+					if !bytes.Equal(bytes.TrimSpace(bufOut.Bytes()), []byte(r.Output)) {
 						checkResult.Error = "command output didn't match string"
 						checkResult.Debug = "command output of '" + r.Command + "' didn't match string '" + r.Output
 						response <- checkResult
@@ -99,10 +97,7 @@ func (c WinRM) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan
 				}
 			}
 		} else {
-			powershellCmd = winrm.Powershell("hostname")
-			bufOut := new(bytes.Buffer)
-			bufErr := new(bytes.Buffer)
-			_, err = client.RunWithContext(context.TODO(), powershellCmd, bufOut, bufErr)
+			_, err = client.RunWithContext(context.TODO(), winrm.Powershell("hostname"), io.Discard, io.Discard)
 			if err != nil {
 				checkResult.Error = "connection test failed with creds " + username + ":" + password
 				checkResult.Debug = err.Error()

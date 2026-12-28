@@ -4,12 +4,10 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"math/rand/v2"
 	"net/http"
 	"net/url"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -102,6 +100,12 @@ func (c Web) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan c
 			return
 		}
 
+		defer func() {
+			if err := resp.Body.Close(); err != nil {
+				slog.Error("failed to close http response body", "error", err)
+			}
+		}()
+
 		if u.Status != 0 && resp.StatusCode != u.Status {
 			checkResult.Error = "status returned by webserver was incorrect"
 			checkResult.Debug = "status was " + strconv.Itoa(resp.StatusCode) + " wanted " + strconv.Itoa(u.Status) + " for url " + u.Path
@@ -109,12 +113,7 @@ func (c Web) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan c
 			return
 		}
 
-		defer func() {
-			if err := resp.Body.Close(); err != nil {
-				slog.Error("failed to close http response body", "error", err)
-			}
-		}()
-		body, err := io.ReadAll(resp.Body)
+		content, err := evaluateTransfer(resp.Body, u.Regex, false)
 		if err != nil {
 			checkResult.Error = "error reading page content"
 			checkResult.Debug = "error was '" + err.Error() + "' for url " + u.Path
@@ -123,25 +122,19 @@ func (c Web) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan c
 		}
 
 		if u.Regex != "" {
-			re, err := regexp.Compile(u.Regex)
-			if err != nil {
+			if content.regexErr != nil {
 				checkResult.Error = "error compiling regex to match for web page"
-				checkResult.Debug = err.Error()
+				checkResult.Debug = content.regexErr.Error()
 				response <- checkResult
 				return
 			}
-			reFind := re.Find(body)
-			if reFind == nil {
+			if !content.regexMatched {
 				checkResult.Error = "didn't find regex on page"
 				checkResult.Debug = "couldn't find regex \"" + u.Regex + "\" for " + u.Path
 				response <- checkResult
 				return
-			} else {
-				checkResult.Status = true
-				checkResult.Debug = "matched regex \"" + u.Regex + "\" for " + u.Path
-				response <- checkResult
-				return
 			}
+			checkResult.Debug = "matched regex \"" + u.Regex + "\" for " + u.Path
 		}
 
 		checkResult.Status = true

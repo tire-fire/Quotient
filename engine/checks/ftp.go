@@ -2,10 +2,8 @@ package checks
 
 import (
 	"errors"
-	"io"
 	"log/slog"
 	"math/rand"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -71,7 +69,7 @@ func (c Ftp) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan c
 					slog.Error("failed to close ftp reader", "error", err)
 				}
 			}()
-			buf, err := io.ReadAll(r)
+			content, err := evaluateTransfer(r, file.Regex, file.Hash != "")
 			if err != nil {
 				checkResult.Error = "failed to read ftp file"
 				checkResult.Debug = "tried to read " + file.Name
@@ -79,33 +77,23 @@ func (c Ftp) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan c
 				return
 			}
 			if file.Regex != "" {
-				re, err := regexp.Compile(file.Regex)
-				if err != nil {
+				if content.regexErr != nil {
 					checkResult.Error = "error compiling regex to match for ftp file"
-					checkResult.Debug = err.Error()
+					checkResult.Debug = content.regexErr.Error()
 					response <- checkResult
 					return
 				}
-				reFind := re.Find(buf)
-				if reFind == nil {
+				if !content.regexMatched {
 					checkResult.Error = "couldn't find regex in file"
 					checkResult.Debug = "couldn't find regex \"" + file.Regex + "\" for " + file.Name
 					response <- checkResult
 					return
 				}
-			} else if file.Hash != "" {
-				fileHash, err := StringHash(string(buf))
-				if err != nil {
-					checkResult.Error = "error calculating file hash"
-					checkResult.Debug = err.Error()
-					response <- checkResult
-					return
-				} else if !strings.EqualFold(fileHash, file.Hash) {
-					checkResult.Error = "file hash did not match"
-					checkResult.Debug = "file hash " + fileHash + " did not match specified hash " + file.Hash
-					response <- checkResult
-					return
-				}
+			} else if file.Hash != "" && !strings.EqualFold(content.hash, file.Hash) {
+				checkResult.Error = "file hash did not match"
+				checkResult.Debug = "file hash " + content.hash + " did not match specified hash " + file.Hash
+				response <- checkResult
+				return
 			}
 		}
 

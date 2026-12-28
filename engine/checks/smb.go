@@ -1,11 +1,9 @@
 package checks
 
 import (
-	"io"
 	"log/slog"
 	"math/rand"
 	"net"
-	"regexp"
 	"strconv"
 
 	"github.com/hirochachacha/go-smb2"
@@ -100,7 +98,7 @@ func (c Smb) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan c
 				}
 			}()
 
-			buf, err := io.ReadAll(f)
+			content, err := evaluateTransfer(f, file.Regex, file.Hash != "")
 			if err != nil {
 				checkResult.Error = "failed to read file"
 				checkResult.Debug = "creds " + username + ":" + password + ", file was " + file.Name + " (" + err.Error() + ")"
@@ -109,15 +107,13 @@ func (c Smb) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan c
 			}
 
 			if file.Regex != "" {
-				re, err := regexp.Compile(file.Regex)
-				if err != nil {
+				if content.regexErr != nil {
 					checkResult.Error = "error compiling regex to match for smb file"
-					checkResult.Debug = err.Error()
+					checkResult.Debug = content.regexErr.Error()
 					response <- checkResult
 					return
 				}
-				reFind := re.Find(buf)
-				if reFind == nil {
+				if !content.regexMatched {
 					checkResult.Error = "couldn't find regex in file"
 					checkResult.Debug = "couldn't find regex \"" + file.Regex + "\" for " + file.Name
 					response <- checkResult
@@ -128,15 +124,9 @@ func (c Smb) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan c
 				response <- checkResult
 				return
 			} else if file.Hash != "" {
-				fileHash, err := StringHash(string(buf))
-				if err != nil {
-					checkResult.Error = "error calculating file hash"
-					checkResult.Debug = "file " + file.Name + ", " + err.Error()
-					response <- checkResult
-					return
-				} else if fileHash != file.Hash {
+				if content.hash != file.Hash {
 					checkResult.Error = "file hash did not match"
-					checkResult.Debug = "file " + file.Name + " hash " + fileHash + " did not match specified hash " + file.Hash
+					checkResult.Debug = "file " + file.Name + " hash " + content.hash + " did not match specified hash " + file.Hash
 					response <- checkResult
 					return
 				}
