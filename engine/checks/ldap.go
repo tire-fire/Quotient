@@ -1,10 +1,12 @@
 package checks
 
 import (
+	"context"
+	"crypto/tls"
 	"fmt"
 	"log/slog"
+	"net"
 	"strings"
-	"time"
 
 	ldap "github.com/go-ldap/ldap/v3"
 )
@@ -15,45 +17,40 @@ type Ldap struct {
 	Encrypted bool
 }
 
-func (c Ldap) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan chan Result) {
-	definition := func(teamID uint, teamIdentifier string, checkResult Result, response chan Result) {
-		// Set timeout
-		ldap.DefaultTimeout = time.Duration(c.Timeout) * time.Second
-
+func (c Ldap) Run(ctx context.Context, teamID uint, teamIdentifier string, roundID uint) Result {
+	return c.Service.run(ctx, teamID, teamIdentifier, roundID, func(checkResult Result) Result {
 		username, password, err := c.getCreds(teamID)
 		if err != nil {
 			checkResult.Error = "error getting creds"
 			checkResult.Debug = err.Error()
-			response <- checkResult
-			return
+			return checkResult
 		}
 
-		scheme := "ldap"
+		addr := checkAddress(c.Target, c.Port)
+		var conn net.Conn
 		if c.Encrypted {
-			scheme = "ldaps"
+			conn, err = dialTLSAttempt(ctx, addr, &tls.Config{ServerName: c.Target})
+		} else {
+			conn, err = dialAttempt(ctx, "tcp", addr)
 		}
-		lconn, err := ldap.DialURL(fmt.Sprintf("%s://%s:%d", scheme, c.Target, c.Port))
 		if err != nil {
 			checkResult.Error = "failed to connect"
 			checkResult.Debug = "login " + username + " password " + password + " failed with error: " + err.Error()
-			response <- checkResult
-			return
+			return checkResult
 		}
+		lconn := ldap.NewConn(conn, c.Encrypted)
+		lconn.Start()
 		defer func() {
 			if err := lconn.Close(); err != nil {
 				slog.Error("failed to close ldap connection", "error", err)
 			}
 		}()
 
-		// Set message timeout
-		lconn.SetTimeout(time.Duration(c.Timeout) * time.Second)
-
 		// Attempt to login
 		splitDomain := strings.Split(c.Domain, ".")
 		if len(splitDomain) != 2 {
 			checkResult.Error = "Configured domain is not valid (needs to be domain and tld)"
-			response <- checkResult
-			return
+			return checkResult
 		}
 
 		authString := fmt.Sprintf("%s@%s", username, c.Domain)
@@ -61,16 +58,13 @@ func (c Ldap) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan 
 		if err != nil {
 			checkResult.Error = "login failed for " + username
 			checkResult.Debug = "auth string " + authString + ", login " + username + " password " + password + " failed with error: " + err.Error()
-			response <- checkResult
-			return
+			return checkResult
 		}
 
 		checkResult.Status = true
 		checkResult.Debug = "login successful for username " + username + " password " + password
-		response <- checkResult
-	}
-
-	c.Service.Run(teamID, teamIdentifier, roundID, resultsChan, definition)
+		return checkResult
+	})
 }
 
 func (c *Ldap) Verify(box string, ip string, points int, timeout int, slapenalty int, slathreshold int) error {

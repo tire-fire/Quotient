@@ -3,7 +3,7 @@ package checks
 import (
 	"net"
 	"testing"
-	"time"
+
 
 	"github.com/miekg/dns"
 	"github.com/stretchr/testify/assert"
@@ -39,14 +39,8 @@ func TestDnsMxAnswerMatchesExpectedExchanger(t *testing.T) {
 		require.NoError(t, c.Verify("box01", "127.0.0.1", 10, 5, 0, 0))
 		c.Port = pc.LocalAddr().(*net.UDPAddr).Port
 
-		results := make(chan Result, 1)
-		c.Run(1, "01", 1, results)
-		select {
-		case r := <-results:
-			assert.Equal(t, tc.pass, r.Status, "expected %q: error=%q debug=%q", tc.expected, r.Error, r.Debug)
-		case <-time.After(10 * time.Second):
-			t.Fatal("no result")
-		}
+		r := runForTest(t, c)
+		assert.Equal(t, tc.pass, r.Status, "expected %q: error=%q debug=%q", tc.expected, r.Error, r.Debug)
 	}
 }
 

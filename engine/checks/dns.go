@@ -1,6 +1,7 @@
 package checks
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math/rand"
@@ -22,8 +23,8 @@ type DnsRecord struct {
 	Answer []string
 }
 
-func (c Dns) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan chan Result) {
-	definition := func(teamID uint, teamIdentifier string, checkResult Result, response chan Result) {
+func (c Dns) Run(ctx context.Context, teamID uint, teamIdentifier string, roundID uint) Result {
+	return c.Service.run(ctx, teamID, teamIdentifier, roundID, func(checkResult Result) Result {
 		// Pick a record
 		record := c.Record[rand.Intn(len(c.Record))] // #nosec G404 -- non-crypto selection of DNS record to test
 		fqdn := dns.Fqdn(strings.ReplaceAll(dns.Fqdn(record.Domain), "_", teamIdentifier))
@@ -40,37 +41,33 @@ func (c Dns) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan c
 			msg.SetQuestion(fqdn, dns.TypeMX)
 		}
 
-		// Make it obey timeout via deadline
-		// deadctx, cancel := context.WithTimeout(context.TODO(), time.Duration(2)*time.Second)
-		// defer cancel()
-
-		// Send the query
-		client := dns.Client{Timeout: time.Duration(c.Timeout-1) * time.Second, DialTimeout: time.Duration(c.Timeout-1) * time.Second}
-		// _, _ = dns.ExchangeContext(deadctx, &msg, fmt.Sprintf("%s:%d", c.Target, c.Port)) // double tap for propagation
-		in, rtt, err := client.Exchange(&msg, fmt.Sprintf("%s:%d", c.Target, c.Port))
-		if err != nil {
-			if errors.Is(err, os.ErrDeadlineExceeded) {
-				in, rtt, err = client.Exchange(&msg, fmt.Sprintf("%s:%d", c.Target, c.Port))
-				if err != nil {
-					checkResult.Error = "error sending query"
-					checkResult.Debug = "record " + record.Domain + ":" + fmt.Sprint(record.Answer) + fmt.Sprintf("(took %s)", rtt) + ": " + err.Error()
-					response <- checkResult
-					return
-				}
-			} else {
-				checkResult.Error = "error sending query"
-				checkResult.Debug = "record " + record.Domain + ":" + fmt.Sprint(record.Answer) + fmt.Sprintf("(took %s)", rtt) + ": " + err.Error()
-				response <- checkResult
-				return
+		client := dns.Client{Timeout: time.Duration(c.Timeout-1) * time.Second}
+		addr := checkAddress(c.Target, c.Port)
+		exchange := func() (*dns.Msg, time.Duration, error) {
+			conn, err := client.DialContext(ctx, addr)
+			if err != nil {
+				return nil, 0, err
 			}
+			defer conn.Close()
+			stop := interruptOnCancel(ctx, func() { _ = conn.Close() })
+			defer stop()
+			return client.ExchangeWithConnContext(ctx, &msg, conn)
+		}
+		in, rtt, err := exchange()
+		if errors.Is(err, os.ErrDeadlineExceeded) && ctx.Err() == nil {
+			in, rtt, err = exchange()
+		}
+		if err != nil {
+			checkResult.Error = "error sending query"
+			checkResult.Debug = "record " + record.Domain + ":" + fmt.Sprint(record.Answer) + fmt.Sprintf("(took %s)", rtt) + ": " + err.Error()
+			return checkResult
 		}
 
 		// Check if we got any records
 		if len(in.Answer) < 1 {
 			checkResult.Error = "no records received"
 			checkResult.Debug = "record " + record.Domain + "-> " + fmt.Sprint(record.Answer)
-			response <- checkResult
-			return
+			return checkResult
 		}
 
 		// Loop through results and check for correct match
@@ -81,8 +78,7 @@ func (c Dns) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan c
 				if dnsAnswerMatches(answer, expectedAnswer) {
 					checkResult.Status = true
 					checkResult.Debug = fmt.Sprintf("record %s returned %s. acceptable answers were: %v", record.Domain, expectedAnswer, record.Answer)
-					response <- checkResult
-					return
+					return checkResult
 				}
 			}
 		}
@@ -90,10 +86,8 @@ func (c Dns) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan c
 		// If we reach here no records matched expected IP and check fails
 		checkResult.Error = "incorrect answer(s) received from DNS"
 		checkResult.Debug = "record " + record.Domain + "-> acceptable answers were: " + fmt.Sprint(record.Answer) + ", received " + fmt.Sprint(in.Answer)
-		response <- checkResult
-	}
-
-	c.Service.Run(teamID, teamIdentifier, roundID, resultsChan, definition)
+		return checkResult
+	})
 }
 
 // dnsAnswerMatches compares an A answer's address, or an MX answer's mail

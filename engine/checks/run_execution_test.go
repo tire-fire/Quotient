@@ -141,19 +141,10 @@ func TestWebRun_ActualExecution(t *testing.T) {
 				require.NoError(t, err)
 			}
 
-			// Run the ACTUAL check
-			resultsChan := make(chan Result, 1)
-			tt.webCheck.Run(1, "01", 1, resultsChan)
-
-			// Wait for result with timeout
-			select {
-			case result := <-resultsChan:
-				assert.Equal(t, tt.expectedStatus, result.Status, "status mismatch")
-				if tt.expectedError != "" {
-					assert.Contains(t, result.Error, tt.expectedError, "error message mismatch")
-				}
-			case <-time.After(10 * time.Second):
-				t.Fatal("check timed out")
+			result := runForTest(t, tt.webCheck)
+			assert.Equal(t, tt.expectedStatus, result.Status, "status mismatch")
+			if tt.expectedError != "" {
+				assert.Contains(t, result.Error, tt.expectedError, "error message mismatch")
 			}
 		})
 	}
@@ -213,17 +204,8 @@ func TestTcpRun_ActualExecution(t *testing.T) {
 				},
 			}
 
-			// Run the ACTUAL check
-			resultsChan := make(chan Result, 1)
-			tcpCheck.Run(1, "01", 1, resultsChan)
-
-			// Wait for result
-			select {
-			case result := <-resultsChan:
-				assert.Equal(t, tt.expectedStatus, result.Status, "status mismatch")
-			case <-time.After(10 * time.Second):
-				t.Fatal("check timed out")
-			}
+			result := runForTest(t, tcpCheck)
+			assert.Equal(t, tt.expectedStatus, result.Status, "status mismatch")
 		})
 	}
 }
@@ -347,17 +329,8 @@ func TestDnsRun_ActualExecution(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// Run the ACTUAL check
-			resultsChan := make(chan Result, 1)
-			tt.dnsCheck.Run(1, "01", 1, resultsChan)
-
-			// Wait for result
-			select {
-			case result := <-resultsChan:
-				assert.Equal(t, tt.expectedStatus, result.Status, "status mismatch")
-			case <-time.After(10 * time.Second):
-				t.Fatal("check timed out")
-			}
+			result := runForTest(t, tt.dnsCheck)
+			assert.Equal(t, tt.expectedStatus, result.Status, "status mismatch")
 		})
 	}
 }
@@ -419,19 +392,10 @@ func TestCustomRun_ActualExecution(t *testing.T) {
 				Regex:   tt.regex,
 			}
 
-			// Run the ACTUAL check
-			resultsChan := make(chan Result, 1)
-			customCheck.Run(1, "01", 1, resultsChan)
-
-			// Wait for result
-			select {
-			case result := <-resultsChan:
-				assert.Equal(t, tt.expectedStatus, result.Status, "status mismatch")
-				if tt.expectedError != "" {
-					assert.Contains(t, result.Error, tt.expectedError, "error message mismatch")
-				}
-			case <-time.After(10 * time.Second):
-				t.Fatal("check timed out")
+			result := runForTest(t, customCheck)
+			assert.Equal(t, tt.expectedStatus, result.Status, "status mismatch")
+			if tt.expectedError != "" {
+				assert.Contains(t, result.Error, tt.expectedError, "error message mismatch")
 			}
 		})
 	}
@@ -450,96 +414,13 @@ func TestPingRun_ActualExecution(t *testing.T) {
 			AllowPacketLoss: false,
 		}
 
-		// Run the ACTUAL check
-		resultsChan := make(chan Result, 1)
-		pingCheck.Run(1, "01", 1, resultsChan)
-
-		// Wait for result
-		select {
-		case result := <-resultsChan:
-			// Ping might fail due to permissions, but test should complete
-			t.Logf("Ping result: status=%v, error=%s", result.Status, result.Error)
-		case <-time.After(10 * time.Second):
-			t.Fatal("check timed out")
-		}
+		result := runForTest(t, pingCheck)
+		// Ping might fail due to permissions, but test should complete
+		t.Logf("Ping result: status=%v, error=%s", result.Status, result.Error)
 	})
 }
 
-// TestServiceTimeout verifies timeout handling
-func TestServiceTimeout(t *testing.T) {
-	t.Run("web check times out", func(t *testing.T) {
-		// Server that hangs
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			time.Sleep(10 * time.Second) // Longer than timeout
-		}))
-		defer server.Close()
 
-		_, portStr, _ := net.SplitHostPort(server.Listener.Addr().String())
-		var port int
-		_, err := fmt.Sscanf(portStr, "%d", &port)
-		require.NoError(t, err)
-
-		webCheck := &Web{
-			Service: Service{
-				Target:  "127.0.0.1",
-				Port:    port,
-				Timeout: 1, // 1 second timeout
-			},
-			Scheme: "http",
-			Url:    []urlData{{Path: "/"}},
-		}
-
-		resultsChan := make(chan Result, 1)
-		webCheck.Run(1, "01", 1, resultsChan)
-
-		// Should timeout and return result
-		select {
-		case result := <-resultsChan:
-			assert.False(t, result.Status, "should fail on timeout")
-			// Race between HTTP client timeout and wrapper timeout - either is acceptable
-			validErrors := []string{"web request errored out", "check timeout exceeded"}
-			assert.Contains(t, validErrors, result.Error, "expected a timeout error")
-		case <-time.After(5 * time.Second):
-			t.Fatal("test timed out waiting for check timeout")
-		}
-	})
-}
-
-// TestBufferedChannelPreventsGoroutineLeak verifies that check goroutines
-// are not leaked when the caller times out before the check completes.
-func TestBufferedChannelPreventsGoroutineLeak(t *testing.T) {
-	// done is closed by the check goroutine when it finishes.
-	done := make(chan struct{})
-
-	svc := &Service{
-		Name:    "leak-test",
-		Target:  "127.0.0.1",
-		Timeout: 1, // 1-second timeout, check sleeps 2 s
-	}
-
-	// definition sleeps longer than the timeout, then sends; with a buffered
-	// channel the send succeeds immediately regardless of the caller's state.
-	definition := func(teamID uint, teamIdentifier string, checkResult Result, response chan Result) {
-		defer close(done)
-		time.Sleep(2 * time.Second)
-		checkResult.Status = true
-		response <- checkResult // must not block
-	}
-
-	resultsChan := make(chan Result, 1)
-
-
-	svc.Run(1, "01", 1, resultsChan, definition)
-
-	// Run returned on timeout; now wait for the check goroutine to exit.
-	select {
-	case <-done:
-		// goroutine exited; buffered channel let it send without blocking
-	case <-time.After(5 * time.Second):
-		t.Fatal("check goroutine did not exit — possible goroutine leak")
-	}
-
-}
 
 func TestSshRun_DomainExecution(t *testing.T) {
 	_, priv, err := ed25519.GenerateKey(rand.Reader)
@@ -610,16 +491,9 @@ func TestSshRun_DomainExecution(t *testing.T) {
 		Domain: "team_.example.com",
 	}
 
-	resultsChan := make(chan Result, 1)
-	sshCheck.Run(1, "01", 1, resultsChan)
-
-	select {
-	case result := <-resultsChan:
-		assert.True(t, result.Status, "debug: %s, error: %s", result.Debug, result.Error)
-		assert.Contains(t, result.Debug, "jdoe@team01.example.com:s3cret")
-	case <-time.After(5 * time.Second):
-		t.Fatal("ssh check timed out")
-	}
+	result := runForTest(t, sshCheck)
+	assert.True(t, result.Status, "debug: %s, error: %s", result.Debug, result.Error)
+	assert.Contains(t, result.Debug, "jdoe@team01.example.com:s3cret")
 }
 
 func TestImapRun_EncryptedSelfSignedCert(t *testing.T) {
@@ -657,13 +531,6 @@ func TestImapRun_EncryptedSelfSignedCert(t *testing.T) {
 		Encrypted: true,
 	}
 
-	resultsChan := make(chan Result, 1)
-	imapCheck.Run(1, "01", 1, resultsChan)
-
-	select {
-	case result := <-resultsChan:
-		assert.True(t, result.Status, "debug: %s, error: %s", result.Debug, result.Error)
-	case <-time.After(5 * time.Second):
-		t.Fatal("imap check timed out")
-	}
+	result := runForTest(t, imapCheck)
+	assert.True(t, result.Status, "debug: %s, error: %s", result.Debug, result.Error)
 }

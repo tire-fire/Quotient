@@ -8,7 +8,6 @@ import (
 	"math/rand"
 	"net"
 	"net/smtp"
-	"time"
 )
 
 // generateRandomContent creates random email content for variety.
@@ -38,13 +37,8 @@ func (a unencryptedAuth) Start(server *smtp.ServerInfo) (string, []byte, error) 
 	return a.Auth.Start(&s)
 }
 
-func (c Smtp) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan chan Result) {
-	definition := func(teamID uint, teamIdentifier string, checkResult Result, response chan Result) {
-		// Create a dialer
-		dialer := net.Dialer{
-			Timeout: time.Duration(c.Timeout) * time.Second,
-		}
-
+func (c Smtp) Run(ctx context.Context, teamID uint, teamIdentifier string, roundID uint) Result {
+	return c.Service.run(ctx, teamID, teamIdentifier, roundID, func(checkResult Result) Result {
 		subject, body := generateRandomContent()
 
 		// ***********************************************
@@ -53,16 +47,14 @@ func (c Smtp) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan 
 		if err != nil {
 			checkResult.Error = "error getting creds"
 			checkResult.Debug = err.Error()
-			response <- checkResult
-			return
+			return checkResult
 		}
 
 		toUser, _, err := c.getCreds(teamID)
 		if err != nil {
 			checkResult.Error = "error getting creds"
 			checkResult.Debug = err.Error()
-			response <- checkResult
-			return
+			return checkResult
 		}
 
 		auth := unencryptedAuth{smtp.PlainAuth("", username+c.Domain, password, c.Target)}
@@ -77,22 +69,23 @@ func (c Smtp) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan 
 		// auth := smtp.PlainAuth("", d.Username, d.Password, d.Host)
 		// Create TLS config
 		tlsConfig := tls.Config{
+			ServerName:         c.Target,
 			InsecureSkipVerify: true, // #nosec G402 -- competition services may use self-signed certs
 		}
 
 		// Declare these for the below if block
 		var conn net.Conn
+		addr := checkAddress(c.Target, c.Port)
 
 		if c.Encrypted {
-			conn, err = tls.DialWithDialer(&dialer, "tcp", fmt.Sprintf("%s:%d", c.Target, c.Port), &tlsConfig)
+			conn, err = dialTLSAttempt(ctx, addr, &tlsConfig)
 		} else {
-			conn, err = dialer.DialContext(context.TODO(), "tcp", fmt.Sprintf("%s:%d", c.Target, c.Port))
+			conn, err = dialAttempt(ctx, "tcp", addr)
 		}
 		if err != nil {
 			checkResult.Error = "connection to server failed"
 			checkResult.Debug = err.Error()
-			response <- checkResult
-			return
+			return checkResult
 		}
 		defer func() {
 			if err := conn.Close(); err != nil {
@@ -105,12 +98,8 @@ func (c Smtp) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan 
 		if err != nil {
 			checkResult.Error = "smtp client creation failed"
 			checkResult.Debug = err.Error()
-			response <- checkResult
-			return
+			return checkResult
 		}
-		// nolint:errcheck
-		defer sconn.Quit()
-
 		// Login
 		if len(c.CredLists) > 0 {
 			authSupported, _ := sconn.Extension("AUTH")
@@ -119,8 +108,7 @@ func (c Smtp) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan 
 				if err != nil {
 					checkResult.Error = "login failed for " + username + ":" + password
 					checkResult.Debug = err.Error()
-					response <- checkResult
-					return
+					return checkResult
 				}
 			}
 		}
@@ -130,8 +118,7 @@ func (c Smtp) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan 
 		if err != nil {
 			checkResult.Error = "setting sender failed"
 			checkResult.Debug = err.Error()
-			response <- checkResult
-			return
+			return checkResult
 		}
 
 		// Set the receiver
@@ -139,8 +126,7 @@ func (c Smtp) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan 
 		if err != nil {
 			checkResult.Error = "setting receiver failed"
 			checkResult.Debug = err.Error()
-			response <- checkResult
-			return
+			return checkResult
 		}
 
 		// Create email writer
@@ -148,8 +134,7 @@ func (c Smtp) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan 
 		if err != nil {
 			checkResult.Error = "creating email writer failed"
 			checkResult.Debug = err.Error()
-			response <- checkResult
-			return
+			return checkResult
 		}
 		defer func() {
 			if err := wc.Close(); err != nil {
@@ -165,16 +150,13 @@ func (c Smtp) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan 
 		if err != nil {
 			checkResult.Error = "writing message failed"
 			checkResult.Debug = err.Error()
-			response <- checkResult
-			return
+			return checkResult
 		}
 
 		checkResult.Status = true
 		checkResult.Debug = "successfully wrote '" + message + "' to " + toUser + " from " + username
-		response <- checkResult
-	}
-
-	c.Service.Run(teamID, teamIdentifier, roundID, resultsChan, definition)
+		return checkResult
+	})
 }
 
 func (c *Smtp) Verify(box string, ip string, points int, timeout int, slapenalty int, slathreshold int) error {

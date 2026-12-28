@@ -1,6 +1,7 @@
 package checks
 
 import (
+	"context"
 	"bytes"
 	"errors"
 	"fmt"
@@ -8,8 +9,8 @@ import (
 	"math/rand"
 	"os"
 	"regexp"
-	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -70,23 +71,21 @@ func formatSSHUsername(username, domain, teamIdentifier string) string {
 	return username + "@" + d
 }
 
-func (c Ssh) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan chan Result) {
-	definition := func(teamID uint, teamIdentifier string, checkResult Result, response chan Result) {
+func (c Ssh) Run(ctx context.Context, teamID uint, teamIdentifier string, roundID uint) Result {
+	return c.Service.run(ctx, teamID, teamIdentifier, roundID, func(checkResult Result) Result {
 
 		// Create client config
 		username, password, err := c.getCreds(teamID)
 		if err != nil {
 			checkResult.Error = "error getting creds"
 			checkResult.Debug = err.Error()
-			response <- checkResult
-			return
+			return checkResult
 		}
 		username = formatSSHUsername(username, c.Domain, teamIdentifier)
 
 		config := &ssh.ClientConfig{
 			User:            username,
 			HostKeyCallback: ssh.InsecureIgnoreHostKey(), // #nosec G106 -- competition hosts have unknown keys
-			Timeout:         time.Duration(c.Timeout) * time.Second,
 			ClientVersion:   commonSSHClientVersions[rand.Intn(len(commonSSHClientVersions))], // #nosec G404 -- non-crypto random client version
 		}
 		config.SetDefaults()
@@ -96,15 +95,13 @@ func (c Ssh) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan c
 			if err != nil {
 				checkResult.Error = "error opening pubkey"
 				checkResult.Debug = err.Error()
-				response <- checkResult
-				return
+				return checkResult
 			}
 			signer, err := ssh.ParsePrivateKey(key)
 			if err != nil {
 				checkResult.Error = "error parsing private key"
 				checkResult.Debug = err.Error()
-				response <- checkResult
-				return
+				return checkResult
 			}
 			config.Auth = []ssh.AuthMethod{
 				ssh.PublicKeys(signer),
@@ -115,27 +112,31 @@ func (c Ssh) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan c
 			}
 		}
 
+		addr := checkAddress(c.Target, c.Port)
 		for range c.BadAttempts {
+			if ctx.Err() != nil {
+				return checkResult
+			}
 			badConf := &ssh.ClientConfig{
 				User: username,
 				Auth: []ssh.AuthMethod{
 					ssh.Password(uuid.New().String()),
 				},
 				HostKeyCallback: ssh.InsecureIgnoreHostKey(), // #nosec G106 -- competition hosts have unknown keys
-				Timeout:         time.Duration(c.Timeout) * time.Second,
 				ClientVersion:   commonSSHClientVersions[rand.Intn(len(commonSSHClientVersions))], // #nosec G404 -- non-crypto random client version
 			}
 
-			badConn, err := ssh.Dial("tcp", c.Target+":"+strconv.Itoa(c.Port), badConf)
+			badConn, err := dialSSH(ctx, addr, badConf)
 			if err == nil {
 				if err := badConn.Close(); err != nil {
 					slog.Error("failed to close bad ssh connection", "error", err)
 				}
+				_ = badConn.Wait()
 			}
 		}
 
 		// Connect to ssh server
-		conn, err := ssh.Dial("tcp", c.Target+":"+strconv.Itoa(c.Port), config)
+		conn, err := dialSSH(ctx, addr, config)
 		if err != nil {
 			if c.PrivKey != "" {
 				checkResult.Error = "error logging in to ssh server with private key " + c.PrivKey
@@ -144,13 +145,13 @@ func (c Ssh) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan c
 				checkResult.Error = "error logging in to ssh server for creds " + username + ":" + password
 				checkResult.Debug = "error: " + err.Error()
 			}
-			response <- checkResult
-			return
+			return checkResult
 		}
 		defer func() {
 			if err := conn.Close(); err != nil {
 				slog.Error("failed to close ssh connection", "error", err)
 			}
+			_ = conn.Wait()
 		}()
 
 		// Create a session
@@ -158,12 +159,8 @@ func (c Ssh) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan c
 		if err != nil {
 			checkResult.Error = "unable to create ssh session"
 			checkResult.Debug = err.Error()
-			response <- checkResult
-			return
+			return checkResult
 		}
-		// nolint:errcheck
-		defer session.Close()
-
 		// Set up terminal modes
 		modes := ssh.TerminalModes{
 			ssh.ECHO:          0,     // disable echoing
@@ -175,8 +172,7 @@ func (c Ssh) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan c
 		if err := session.RequestPty("xterm", 40, 80, modes); err != nil {
 			checkResult.Error = "couldn't allocate pts"
 			checkResult.Debug = err.Error()
-			response <- checkResult
-			return
+			return checkResult
 		}
 
 		// I/O for shell
@@ -184,12 +180,10 @@ func (c Ssh) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan c
 		if err != nil {
 			checkResult.Error = "couldn't get stdin pipe"
 			checkResult.Debug = err.Error()
-			response <- checkResult
-			return
+			return checkResult
 		}
 
-		var stdoutBytes bytes.Buffer
-		var stderrBytes bytes.Buffer
+		var stdoutBytes, stderrBytes sshOutput
 		session.Stdout = &stdoutBytes
 		session.Stderr = &stderrBytes
 
@@ -197,45 +191,80 @@ func (c Ssh) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan c
 		if err := session.Shell(); err != nil {
 			checkResult.Error = "failed to start shell"
 			checkResult.Debug = "error: " + err.Error()
-			response <- checkResult
-			return
+			return checkResult
 		}
+
+		defer func() {
+			_ = session.Close()
+			_ = conn.Close()
+			_ = session.Wait()
+		}()
 
 		// If any commands specified, run a random one
 		if len(c.Command) > 0 {
 			r := c.Command[rand.Intn(len(c.Command))] // #nosec G404 -- non-crypto selection of command to test
 			_, _ = fmt.Fprintln(stdin, r.Command)
-			time.Sleep(time.Duration(int(time.Duration(c.Timeout)*time.Second) / 8)) // command wait time
+			timer := time.NewTimer(time.Duration(c.Timeout) * time.Second / 8)
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+				return checkResult
+			case <-timer.C:
+			}
+			stdoutBytes.mu.Lock()
+			defer stdoutBytes.mu.Unlock()
+			stderrBytes.mu.Lock()
+			defer stderrBytes.mu.Unlock()
 			if r.Contains {
-				if !strings.Contains(stdoutBytes.String(), r.Output) {
+				if !strings.Contains(stdoutBytes.buf.String(), r.Output) {
 					checkResult.Error = "command output didn't contain string"
-					checkResult.Debug = "command output of '" + r.Command + "' didn't contain string '" + r.Output + "': " + stdoutBytes.String() + ",  " + stderrBytes.String()
-					response <- checkResult
-					return
+					checkResult.Debug = "command output of '" + r.Command + "' didn't contain string '" + r.Output + "': " + stdoutBytes.buf.String() + ",  " + stderrBytes.buf.String()
+					return checkResult
 				}
 			} else if r.UseRegex {
 				re := regexp.MustCompile(r.Output)
-				if !re.Match(stdoutBytes.Bytes()) {
+				if !re.Match(stdoutBytes.buf.Bytes()) {
 					checkResult.Error = "command output didn't match regex"
 					checkResult.Debug = "command output'" + r.Command + "' didn't match regex '" + r.Output
-					response <- checkResult
-					return
+					return checkResult
 				}
 			} else {
-				if stderrBytes.Len() != 0 {
+				if stderrBytes.buf.Len() != 0 {
 					checkResult.Error = "command returned an error"
-					checkResult.Debug = "command stderr was not empty: " + stderrBytes.String()
-					response <- checkResult
-					return
+					checkResult.Debug = "command stderr was not empty: " + stderrBytes.buf.String()
+					return checkResult
 				}
 			}
 		}
 		checkResult.Status = true
 		checkResult.Debug = "creds used were " + username + ":" + password
-		response <- checkResult
-	}
+		return checkResult
+	})
+}
 
-	c.Service.Run(teamID, teamIdentifier, roundID, resultsChan, definition)
+// The shell may still be streaming output when the scoring window ends.
+type sshOutput struct {
+	mu sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *sshOutput) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func dialSSH(ctx context.Context, address string, config *ssh.ClientConfig) (*ssh.Client, error) {
+	raw, err := dialAttempt(ctx, "tcp", address)
+	if err != nil {
+		return nil, err
+	}
+	conn, chans, reqs, err := ssh.NewClientConn(raw, address, config)
+	if err != nil {
+		_ = raw.Close()
+		return nil, err
+	}
+	return ssh.NewClient(conn, chans, reqs), nil
 }
 
 func (c *Ssh) Verify(box string, ip string, points int, timeout int, slapenalty int, slathreshold int) error {

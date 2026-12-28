@@ -2,9 +2,6 @@ package checks
 
 import (
 	"context"
-	"fmt"
-	"log/slog"
-	"net"
 
 	"github.com/mitchellh/go-vnc"
 )
@@ -13,16 +10,15 @@ type Vnc struct {
 	Service
 }
 
-func (c Vnc) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan chan Result) {
-	definition := func(teamID uint, teamIdentifier string, checkResult Result, response chan Result) {
+func (c Vnc) Run(ctx context.Context, teamID uint, teamIdentifier string, roundID uint) Result {
+	return c.Service.run(ctx, teamID, teamIdentifier, roundID, func(checkResult Result) Result {
 
 		// Configure the vnc client
 		username, password, err := c.getCreds(teamID)
 		if err != nil {
 			checkResult.Error = "error getting creds"
 			checkResult.Debug = err.Error()
-			response <- checkResult
-			return
+			return checkResult
 		}
 
 		config := vnc.ClientConfig{
@@ -32,39 +28,24 @@ func (c Vnc) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan c
 		}
 
 		// Dial the vnc server
-		dialer := net.Dialer{}
-		conn, err := dialer.DialContext(context.TODO(), "tcp", fmt.Sprintf("%s:%d", c.Target, c.Port))
+		conn, err := dialAttempt(ctx, "tcp", checkAddress(c.Target, c.Port))
 		if err != nil {
 			checkResult.Error = "connection to vnc server failed"
 			checkResult.Debug = err.Error() + " for creds " + username + ":" + password
-			response <- checkResult
-			return
+			return checkResult
 		}
-		defer func() {
-			if err := conn.Close(); err != nil {
-				slog.Error("failed to close vnc connection", "error", err)
-			}
-		}()
+		defer conn.Close()
 
-		vncClient, err := vnc.Client(conn, &config)
-		if err != nil {
+		if _, err := vnc.Client(conn, &config); err != nil {
 			checkResult.Error = "failed to log in to VNC server"
 			checkResult.Debug = err.Error() + " for creds " + username + ":" + password
-			response <- checkResult
-			return
+			return checkResult
 		}
-		defer func() {
-			if err := vncClient.Close(); err != nil {
-				slog.Error("failed to close vnc client", "error", err)
-			}
-		}()
 
 		checkResult.Status = true
 		checkResult.Debug = "creds " + username + ":" + password
-		response <- checkResult
-	}
-
-	c.Service.Run(teamID, teamIdentifier, roundID, resultsChan, definition)
+		return checkResult
+	})
 }
 
 func (c *Vnc) Verify(box string, ip string, points int, timeout int, slapenalty int, slathreshold int) error {

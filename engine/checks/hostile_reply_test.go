@@ -52,14 +52,8 @@ func hostileChild(t *testing.T, port int, check func(port int) Runner) {
 	t.Helper()
 	if os.Getenv(hostileChildEnv) == t.Name() {
 		p, _ := strconv.Atoi(os.Getenv("HOSTILE_REPLY_PORT"))
-		results := make(chan Result, 1)
-		check(p).Run(1, "01", 1, results)
-		select {
-		case r := <-results:
-			fmt.Printf("CHECK status=%v error=%q debug=%q\n", r.Status, r.Error, r.Debug)
-		case <-time.After(10 * time.Second):
-			fmt.Println("CHECK no result")
-		}
+		r := runForTest(t, check(p))
+		fmt.Printf("CHECK status=%v error=%q debug=%q\n", r.Status, r.Error, r.Debug)
 		return
 	}
 	cmd := exec.Command(os.Args[0], "-test.run", "^"+t.Name()+"$", "-test.v")

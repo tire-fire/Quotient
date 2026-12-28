@@ -171,16 +171,13 @@ func handleTask(ctx context.Context, rdb *redis.Client, runner checks.Runner, ta
 		RunnerID:    runnerID,
 		StartTime:   time.Now().Format(time.RFC3339),
 		StatusText:  "running",
-		// From the definition, not the check's answer: a check the round deadline cuts off never answers, and the
-		// export's max_points sums stored points.
+		// Score exports sum stored points even for timed-out checks.
 		Points: runner.GetPoints(),
 	}
 
 	// Set initial "running" status in Redis for visualization
 	statusJSON, _ := json.Marshal(result)
 	rdb.Set(ctx, taskKey, statusJSON, time.Until(task.Deadline))
-
-	resultsChan := make(chan checks.Result, 1)
 
 	// Set credentials from task payload for the checks to use (per-instance, thread-safe)
 	if len(task.Credentials) > 0 {
@@ -195,44 +192,7 @@ func handleTask(ctx context.Context, rdb *redis.Client, runner checks.Runner, ta
 		runner.SetTaskCredentials(creds)
 	}
 
-	// this currently discards all failed attempts
-	for i := range task.Attempts {
-		slog.Info("running check", "round_id", task.RoundID, "team_id", task.TeamID,
-			"service_type", task.ServiceType, "service_name", task.ServiceName, "attempt", i+1)
-
-		// Create context with deadline
-		checkCtx, cancel := context.WithDeadline(ctx, task.Deadline)
-		defer cancel()
-
-		// Run the check in a goroutine
-		go runner.Run(task.TeamID, task.TeamIdentifier, task.RoundID, resultsChan)
-
-		// Wait for either result or deadline. Only the fields a check produces
-		// are taken from it; task identity, points and runner metadata stay as set above.
-		select {
-		case r := <-resultsChan:
-			result.Status, result.Error, result.Debug, result.Target = r.Status, r.Error, r.Debug, r.Target
-
-			slog.Info("check result received", "round_id", result.RoundID, "team_id", result.TeamID,
-				"service_type", result.ServiceType, "status", result.Status, "debug", result.Debug, "error", result.Error)
-
-		case <-checkCtx.Done():
-			result.Status = false
-			result.Debug = "round ended before check completed"
-			result.Error = "timeout"
-
-			slog.Warn("check timed out", "round_id", task.RoundID, "team_id", task.TeamID,
-				"service_type", task.ServiceType)
-		}
-
-		// Break if successful or deadline passed
-		if result.Status || time.Now().After(task.Deadline) {
-			break
-		}
-		if i < task.Attempts-1 && !waitForRetry(ctx, time.Duration(task.AttemptDelay)*time.Second, task.Deadline) {
-			break
-		}
-	}
+	runAttempts(ctx, runner, task, &result)
 
 	result.EndTime = time.Now().Format(time.RFC3339)
 	result.StatusText = map[bool]string{true: "success", false: "failed"}[result.Status]
@@ -252,6 +212,46 @@ func handleTask(ctx context.Context, rdb *redis.Client, runner checks.Runner, ta
 
 	// Use a longer TTL for completed tasks to ensure they're visible in the UI
 	rdb.Set(ctx, taskKey, resultJSON, 3*time.Minute)
+}
+
+func runAttempts(ctx context.Context, runner checks.Runner, task *engine.Task, result *checks.Result) {
+	roundCtx, cancelRound := context.WithDeadline(ctx, task.Deadline)
+	defer cancelRound()
+	roundClosed := func() bool {
+		if roundCtx.Err() == nil && time.Now().Before(task.Deadline) {
+			return false
+		}
+		result.Status = false
+		result.Debug = "round ended before check completed"
+		result.Error = "timeout"
+		slog.Warn("check timed out", "round_id", task.RoundID, "team_id", task.TeamID,
+			"service_type", task.ServiceType)
+		return true
+	}
+
+	for i := range task.Attempts {
+		if roundClosed() {
+			break
+		}
+		slog.Info("running check", "round_id", task.RoundID, "team_id", task.TeamID,
+			"service_type", task.ServiceType, "service_name", task.ServiceName, "attempt", i+1)
+
+		attemptCtx, cancelAttempt := context.WithTimeout(roundCtx, time.Duration(runner.GetTimeout())*time.Second)
+		r := runner.Run(attemptCtx, task.TeamID, task.TeamIdentifier, task.RoundID)
+		cancelAttempt()
+
+		if roundClosed() {
+			break
+		}
+
+		result.Status, result.Error, result.Debug, result.Target = r.Status, r.Error, r.Debug, r.Target
+		slog.Info("check result received", "round_id", result.RoundID, "team_id", result.TeamID,
+			"service_type", result.ServiceType, "status", result.Status, "debug", result.Debug, "error", result.Error)
+
+		if result.Status || (i < task.Attempts-1 && !waitForRetry(roundCtx, time.Duration(task.AttemptDelay)*time.Second, task.Deadline)) {
+			break
+		}
+	}
 }
 
 // waitForRetry waits delay before the next attempt and reports whether that

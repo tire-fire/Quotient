@@ -7,7 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
+
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -35,14 +35,8 @@ func TestWebCheckSendsBrowserHeaders(t *testing.T) {
 		Scheme:  "http",
 		Url:     []urlData{{Path: "/start", Status: 200}},
 	}
-	resultsChan := make(chan Result, 1)
-	c.Run(1, "01", 1, resultsChan)
-	select {
-	case result := <-resultsChan:
-		require.True(t, result.Status, result.Error+": "+result.Debug)
-	case <-time.After(10 * time.Second):
-		t.Fatal("check timed out")
-	}
+	result := runForTest(t, c)
+	require.True(t, result.Status, result.Error+": "+result.Debug)
 
 	require.Len(t, got, 2, "expected initial request and one redirect hop")
 	for _, h := range got {

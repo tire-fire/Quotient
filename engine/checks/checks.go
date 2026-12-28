@@ -1,6 +1,7 @@
 package checks
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -19,7 +20,8 @@ type TaskCredential struct {
 
 // checks for each service
 type Runner interface {
-	Run(teamID uint, identifier string, roundID uint, resultsChan chan Result)
+	// Run waits for the check and its deferred cleanup, not just for the context to expire.
+	Run(ctx context.Context, teamID uint, identifier string, roundID uint) Result
 	Runnable() bool
 	Verify(box string, ip string, points int, timeout int, slapenalty int, slathreshold int) error
 	GetType() string
@@ -187,50 +189,37 @@ func (service *Service) Runnable() bool {
 	return true
 }
 
-func (service *Service) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan chan Result, definition func(teamID uint, teamIdentifier string, checkResult Result, response chan Result)) {
+func (service *Service) run(ctx context.Context, teamID uint, teamIdentifier string, roundID uint, check func(Result) Result) (result Result) {
 	service.Target = strings.ReplaceAll(service.Target, "_", teamIdentifier)
-
-	checkResult := Result{
+	initial := Result{
 		TeamID:      teamID,
 		ServiceName: service.Name,
 		Target:      service.Target,
-		Status:      false,
 		ServiceType: service.ServiceType,
 		RoundID:     roundID,
 	}
 
-	slog.Debug("Running check", "teamID", teamID, "serviceName", service.Name, "target", service.Target)
-	response := make(chan Result, 1)
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("check panicked", "service", initial.ServiceName, "team", teamID, "panic", r)
+			result = initial
+			result.Error = "check crashed on the service's response"
+			result.Debug = fmt.Sprint(r)
+		}
+		err := ctx.Err()
+		deadline, hasDeadline := ctx.Deadline()
+		if errors.Is(err, context.DeadlineExceeded) || (hasDeadline && !time.Now().Before(deadline)) {
+			result = initial
+			result.Error = "check timeout exceeded"
+		} else if err != nil {
+			result = initial
+			result.Error = "check canceled"
+		}
+	}()
 
-	// A check library that panics on a malformed reply from a team's server
-	// must fail that check, not kill the runner and every task it holds.
-	// checkResult is passed by value: Run writes it on timeout while the
-	// definition may still be running.
-	go func(initial Result) {
-		defer func() {
-			if r := recover(); r != nil {
-				slog.Error("check panicked", "service", initial.ServiceName, "team", teamID, "panic", r)
-				failed := initial
-				failed.Error = "check crashed on the service's response"
-				failed.Debug = fmt.Sprint(r)
-				select {
-				case response <- failed:
-				default:
-				}
-			}
-		}()
-		definition(teamID, teamIdentifier, initial, response)
-	}(checkResult)
-
-	select {
-	// ok response
-	case resp := <-response:
-		resultsChan <- resp
-		return
-	// timeout
-	case <-time.After(time.Duration(service.Timeout) * time.Second):
-		checkResult.Error = "check timeout exceeded"
-		resultsChan <- checkResult
-		return
+	if ctx.Err() != nil {
+		return initial
 	}
+	slog.Debug("Running check", "teamID", teamID, "serviceName", service.Name, "target", service.Target)
+	return check(initial)
 }

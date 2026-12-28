@@ -1,14 +1,14 @@
 package checks
 
 import (
+	"context"
 	"errors"
 	"io"
 	"log/slog"
 	"math/rand"
+	"net"
 	"regexp"
-	"strconv"
 	"strings"
-	"time"
 
 	"github.com/jlaffaye/ftp"
 )
@@ -24,14 +24,16 @@ type FtpFile struct {
 	Regex string
 }
 
-func (c Ftp) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan chan Result) {
-	definition := func(teamID uint, teamIdentifier string, checkResult Result, response chan Result) {
-		conn, err := ftp.Dial(c.Target+":"+strconv.Itoa(c.Port), ftp.DialWithTimeout(time.Duration(c.Timeout)*time.Second))
+func (c Ftp) Run(ctx context.Context, teamID uint, teamIdentifier string, roundID uint) Result {
+	return c.Service.run(ctx, teamID, teamIdentifier, roundID, func(checkResult Result) Result {
+		// The same hook covers both the control and passive data sockets.
+		conn, err := ftp.Dial(checkAddress(c.Target, c.Port), ftp.DialWithDialFunc(func(network, address string) (net.Conn, error) {
+			return dialAttempt(ctx, network, address)
+		}))
 		if err != nil {
 			checkResult.Error = "ftp connection failed"
 			checkResult.Debug = err.Error()
-			response <- checkResult
-			return
+			return checkResult
 		}
 		// nolint:errcheck
 		defer conn.Quit()
@@ -45,16 +47,14 @@ func (c Ftp) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan c
 			if err != nil {
 				checkResult.Error = "error getting creds"
 				checkResult.Debug = err.Error()
-				response <- checkResult
-				return
+				return checkResult
 			}
 		}
 		err = conn.Login(username, password)
 		if err != nil {
 			checkResult.Error = "ftp login failed"
 			checkResult.Debug = "creds used were " + username + ":" + password + " with error " + err.Error()
-			response <- checkResult
-			return
+			return checkResult
 		}
 
 		if len(c.File) > 0 {
@@ -63,8 +63,7 @@ func (c Ftp) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan c
 			if err != nil {
 				checkResult.Error = "failed to retrieve file " + file.Name
 				checkResult.Debug = "creds used were " + username + ":" + password
-				response <- checkResult
-				return
+				return checkResult
 			}
 			defer func() {
 				if err := r.Close(); err != nil {
@@ -75,46 +74,39 @@ func (c Ftp) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan c
 			if err != nil {
 				checkResult.Error = "failed to read ftp file"
 				checkResult.Debug = "tried to read " + file.Name
-				response <- checkResult
-				return
+				return checkResult
 			}
 			if file.Regex != "" {
 				re, err := regexp.Compile(file.Regex)
 				if err != nil {
 					checkResult.Error = "error compiling regex to match for ftp file"
 					checkResult.Debug = err.Error()
-					response <- checkResult
-					return
+					return checkResult
 				}
 				reFind := re.Find(buf)
 				if reFind == nil {
 					checkResult.Error = "couldn't find regex in file"
 					checkResult.Debug = "couldn't find regex \"" + file.Regex + "\" for " + file.Name
-					response <- checkResult
-					return
+					return checkResult
 				}
 			} else if file.Hash != "" {
 				fileHash, err := StringHash(string(buf))
 				if err != nil {
 					checkResult.Error = "error calculating file hash"
 					checkResult.Debug = err.Error()
-					response <- checkResult
-					return
+					return checkResult
 				} else if !strings.EqualFold(fileHash, file.Hash) {
 					checkResult.Error = "file hash did not match"
 					checkResult.Debug = "file hash " + fileHash + " did not match specified hash " + file.Hash
-					response <- checkResult
-					return
+					return checkResult
 				}
 			}
 		}
 
 		checkResult.Status = true
 		checkResult.Debug = "creds used were " + username + ":" + password
-		response <- checkResult
-	}
-
-	c.Service.Run(teamID, teamIdentifier, roundID, resultsChan, definition)
+		return checkResult
+	})
 }
 
 func (c *Ftp) Verify(box string, ip string, points int, timeout int, slapenalty int, slathreshold int) error {

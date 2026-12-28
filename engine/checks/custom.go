@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"al.essio.dev/pkg/shellescape"
@@ -65,16 +66,15 @@ func (c *Custom) credentials(teamID uint, named []string, plain bool) (username,
 	return username, password, secrets, nil
 }
 
-func (c Custom) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan chan Result) {
-	definition := func(teamID uint, teamIdentifier string, checkResult Result, response chan Result) {
+func (c Custom) Run(ctx context.Context, teamID uint, teamIdentifier string, roundID uint) Result {
+	return c.Service.run(ctx, teamID, teamIdentifier, roundID, func(checkResult Result) Result {
 
 		named, plain, _ := commandCredentials(c.Command)
 		username, password, secrets, err := c.credentials(teamID, named, plain)
 		if err != nil {
 			checkResult.Error = "error getting creds"
 			checkResult.Debug = err.Error()
-			response <- checkResult
-			return
+			return checkResult
 		}
 
 		// Replace command input keywords. Credentials are shell escaped, who knows what format they are.
@@ -96,19 +96,23 @@ func (c Custom) Run(teamID uint, teamIdentifier string, roundID uint, resultsCha
 		slog.Debug("CUSTOM CHECK COMMAND", "command", formedCommand)
 		checkResult.Debug = formedCommand
 
-		// Create command with timeout context
-		timeout := time.Duration(c.Timeout) * time.Second
-		ctx, cancel := context.WithTimeout(context.Background(), timeout)
-		defer cancel()
 		cmd := exec.CommandContext(ctx, "/bin/sh", "-c", formedCommand) // #nosec G204 -- custom checks intentionally run user-defined commands
+		// Signal children that remain in the shell's process group.
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		cmd.Cancel = func() error {
+			err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			if errors.Is(err, syscall.ESRCH) {
+				return os.ErrProcessDone
+			}
+			return err
+		}
 
 		// Use os.Root to safely handle temp file operations
 		tmpRoot, err := os.OpenRoot("/tmp")
 		if err != nil {
 			checkResult.Error = "error opening tmp directory"
 			checkResult.Debug = err.Error()
-			response <- checkResult
-			return
+			return checkResult
 		}
 		defer func() {
 			if err := tmpRoot.Close(); err != nil {
@@ -121,8 +125,7 @@ func (c Custom) Run(teamID uint, teamIdentifier string, roundID uint, resultsCha
 		if err != nil {
 			checkResult.Error = "error creating tmpfile"
 			checkResult.Debug = err.Error()
-			response <- checkResult
-			return
+			return checkResult
 		}
 		defer func() {
 			if err := tmpfile.Close(); err != nil {
@@ -137,13 +140,15 @@ func (c Custom) Run(teamID uint, teamIdentifier string, roundID uint, resultsCha
 		cmd.Stderr = tmpfile
 
 		err = cmd.Run()
+		if ctx.Err() != nil {
+			return checkResult
+		}
 
 		// Read back the temp file using the root
 		tmpfileRead, err2 := tmpRoot.Open(tmpfileName)
 		if err2 != nil {
 			checkResult.Debug += fmt.Sprintf("\nerror opening tmpfile for reading:\n%s", err2.Error())
-			response <- checkResult
-			return
+			return checkResult
 		}
 		defer func() {
 			if err := tmpfileRead.Close(); err != nil {
@@ -154,44 +159,37 @@ func (c Custom) Run(teamID uint, teamIdentifier string, roundID uint, resultsCha
 		raw, err2 := io.ReadAll(tmpfileRead)
 		if err2 != nil {
 			checkResult.Debug += fmt.Sprintf("\nerror reading tmpfile:\n%s", err2.Error())
-			response <- checkResult
-			return
+			return checkResult
 		}
 		out := string(raw)
 		if err != nil {
 			checkResult.Error += fmt.Sprintf("command returned error:\n%s", err.Error())
 			checkResult.Debug += fmt.Sprintf("\noutput:\n%s", out)
-			response <- checkResult
-			return
+			return checkResult
 		}
 		if c.Regex != "" {
 			re, err := regexp.Compile(c.Regex)
 			if err != nil {
 				checkResult.Error = "error compiling regex"
 				checkResult.Debug = err.Error()
-				response <- checkResult
-				return
+				return checkResult
 			}
 
 			reFind := re.Find([]byte(out))
 			if reFind == nil {
 				checkResult.Error = "output incorrect"
 				checkResult.Debug += " couldn't find regex \"" + c.Regex + "\" in " + out
-				response <- checkResult
-				return
+				return checkResult
 			}
 			checkResult.Status = true
 			checkResult.Debug += " found regex \"" + c.Regex + "\" in " + out
-			response <- checkResult
-			return
+			return checkResult
 		}
 
 		checkResult.Status = true
 		checkResult.Debug += " " + out
-		response <- checkResult
-	}
-
-	c.Service.Run(teamID, teamIdentifier, roundID, resultsChan, definition)
+		return checkResult
+	})
 }
 
 func (c *Custom) Verify(box string, ip string, points int, timeout int, slapenalty int, slathreshold int) error {

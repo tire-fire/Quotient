@@ -1,12 +1,11 @@
 package checks
 
 import (
+	"context"
 	"io"
 	"log/slog"
 	"math/rand"
-	"net"
 	"regexp"
-	"strconv"
 
 	"github.com/hirochachacha/go-smb2"
 )
@@ -24,8 +23,8 @@ type smbFile struct {
 	Regex string
 }
 
-func (c Smb) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan chan Result) {
-	definition := func(teamID uint, teamIdentifier string, checkResult Result, response chan Result) {
+func (c Smb) Run(ctx context.Context, teamID uint, teamIdentifier string, roundID uint) Result {
+	return c.Service.run(ctx, teamID, teamIdentifier, roundID, func(checkResult Result) Result {
 		var username, password string
 		if len(c.CredLists) == 0 {
 			username, password = "guest", ""
@@ -35,17 +34,15 @@ func (c Smb) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan c
 			if err != nil {
 				checkResult.Error = "error getting creds"
 				checkResult.Debug = err.Error()
-				response <- checkResult
-				return
+				return checkResult
 			}
 		}
 
-		conn, err := net.Dial("tcp", c.Target+":"+strconv.Itoa(c.Port))
+		conn, err := dialAttempt(ctx, "tcp", checkAddress(c.Target, c.Port))
 		if err != nil {
 			checkResult.Error = "smb connection failed"
 			checkResult.Debug = err.Error()
-			response <- checkResult
-			return
+			return checkResult
 		}
 		defer func() {
 			if err := conn.Close(); err != nil {
@@ -60,7 +57,7 @@ func (c Smb) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan c
 			},
 		}
 
-		s, err := d.Dial(conn)
+		s, err := d.DialContext(ctx, conn)
 		if err != nil {
 			checkResult.Error = "smb login failed"
 			if len(c.CredLists) == 0 {
@@ -68,9 +65,9 @@ func (c Smb) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan c
 			} else {
 				checkResult.Debug = "error: " + err.Error() + ", creds " + username + ":" + password
 			}
-			response <- checkResult
-			return
+			return checkResult
 		}
+		s = s.WithContext(ctx)
 		// nolint:errcheck
 		defer s.Logoff()
 
@@ -79,9 +76,9 @@ func (c Smb) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan c
 			if err != nil {
 				checkResult.Error = "failed to mount share"
 				checkResult.Debug = "share " + c.Share + ", creds " + username + ":" + password
-				response <- checkResult
-				return
+				return checkResult
 			}
+			fs = fs.WithContext(ctx)
 			// nolint:errcheck
 			defer fs.Umount()
 
@@ -91,8 +88,7 @@ func (c Smb) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan c
 			if err != nil {
 				checkResult.Error = "failed to open file"
 				checkResult.Debug = "creds " + username + ":" + password + ", file was " + file.Name + " (" + err.Error() + ")"
-				response <- checkResult
-				return
+				return checkResult
 			}
 			defer func() {
 				if err := f.Close(); err != nil {
@@ -104,8 +100,7 @@ func (c Smb) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan c
 			if err != nil {
 				checkResult.Error = "failed to read file"
 				checkResult.Debug = "creds " + username + ":" + password + ", file was " + file.Name + " (" + err.Error() + ")"
-				response <- checkResult
-				return
+				return checkResult
 			}
 
 			if file.Regex != "" {
@@ -113,53 +108,43 @@ func (c Smb) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan c
 				if err != nil {
 					checkResult.Error = "error compiling regex to match for smb file"
 					checkResult.Debug = err.Error()
-					response <- checkResult
-					return
+					return checkResult
 				}
 				reFind := re.Find(buf)
 				if reFind == nil {
 					checkResult.Error = "couldn't find regex in file"
 					checkResult.Debug = "couldn't find regex \"" + file.Regex + "\" for " + file.Name
-					response <- checkResult
-					return
+					return checkResult
 				}
 				checkResult.Status = true
 				checkResult.Debug = "smb file " + file.Name + " matched regex, creds " + username + ":" + password
-				response <- checkResult
-				return
+				return checkResult
 			} else if file.Hash != "" {
 				fileHash, err := StringHash(string(buf))
 				if err != nil {
 					checkResult.Error = "error calculating file hash"
 					checkResult.Debug = "file " + file.Name + ", " + err.Error()
-					response <- checkResult
-					return
+					return checkResult
 				} else if fileHash != file.Hash {
 					checkResult.Error = "file hash did not match"
 					checkResult.Debug = "file " + file.Name + " hash " + fileHash + " did not match specified hash " + file.Hash
-					response <- checkResult
-					return
+					return checkResult
 				}
 
 				checkResult.Status = true
 				checkResult.Debug = "smb file " + file.Name + " matched hash file, creds " + username + ":" + password
-				response <- checkResult
-				return
+				return checkResult
 			} else {
 				checkResult.Status = true
 				checkResult.Debug = "smb file " + file.Name + " retrieval successful, creds " + username + ":" + password
-				response <- checkResult
-				return
+				return checkResult
 			}
 		} else {
 			checkResult.Status = true
 			checkResult.Debug = "smb login succeeded, creds " + username + ":" + password
-			response <- checkResult
-			return
+			return checkResult
 		}
-	}
-
-	c.Service.Run(teamID, teamIdentifier, roundID, resultsChan, definition)
+	})
 }
 
 func (c *Smb) Verify(box string, ip string, points int, timeout int, slapenalty int, slathreshold int) error {

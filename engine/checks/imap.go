@@ -1,11 +1,9 @@
 package checks
 
 import (
+	"context"
 	"crypto/tls"
-	"fmt"
-	"log/slog"
 	"net"
-	"time"
 
 	"github.com/emersion/go-imap"
 	"github.com/emersion/go-imap/client"
@@ -17,43 +15,44 @@ type Imap struct {
 	Encrypted bool
 }
 
-func (c Imap) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan chan Result) {
-	definition := func(teamID uint, teamIdentifier string, checkResult Result, response chan Result) {
-		dialer := net.Dialer{
-			Timeout: time.Duration(c.Timeout) * time.Second,
-		}
-
-		var cl *client.Client
+func (c Imap) Run(ctx context.Context, teamID uint, teamIdentifier string, roundID uint) Result {
+	return c.Service.run(ctx, teamID, teamIdentifier, roundID, func(checkResult Result) Result {
+		addr := checkAddress(c.Target, c.Port)
+		var conn net.Conn
 		var err error
-
 		if c.Encrypted {
-			cl, err = client.DialWithDialerTLS(&dialer, fmt.Sprintf("%s:%d", c.Target, c.Port), &tls.Config{InsecureSkipVerify: true}) // #nosec G402 -- competition services may use self-signed certs
+			conn, err = dialTLSAttempt(ctx, addr, &tls.Config{ServerName: c.Target, InsecureSkipVerify: true}) // #nosec G402 -- competition services may use self-signed certs
 		} else {
-			cl, err = client.DialWithDialer(&dialer, fmt.Sprintf("%s:%d", c.Target, c.Port))
+			conn, err = dialAttempt(ctx, "tcp", addr)
 		}
 		if err != nil {
 			checkResult.Error = "connection to server failed"
 			checkResult.Debug = err.Error()
-			response <- checkResult
-			return
+			return checkResult
 		}
+		var cl *client.Client
 		defer func() {
-			if err := cl.Close(); err != nil {
-				slog.Error("failed to close imap client", "error", err)
+			_ = conn.Close()
+			if cl != nil {
+				<-cl.LoggedOut()
 			}
 		}()
+		opened, err := client.New(conn)
+		if err != nil {
+			checkResult.Error = "connection to server failed"
+			checkResult.Debug = err.Error()
+			return checkResult
+		}
+		cl = opened
 
 		if len(c.CredLists) > 0 {
 			username, password, err := c.getCreds(teamID)
 			if err != nil {
 				checkResult.Error = "error getting creds"
 				checkResult.Debug = err.Error()
-				response <- checkResult
-				return
+				return checkResult
 			}
 
-			// Set timeout for commands
-			cl.Timeout = time.Duration(c.Timeout) * time.Second
 			if c.Domain != "" {
 				username = username + c.Domain
 			}
@@ -63,32 +62,31 @@ func (c Imap) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan 
 			if err != nil {
 				checkResult.Error = "login failed"
 				checkResult.Debug = "creds " + username + ":" + password + ", error: " + err.Error()
-				response <- checkResult
-				return
+				return checkResult
 			}
-			// nolint:errcheck
-			defer cl.Logout()
-
 			// List mailboxes
-			mailboxes := make(chan *imap.MailboxInfo, 10)
+			mailboxes := make(chan *imap.MailboxInfo)
+			drained := make(chan struct{})
+			go func() {
+				defer close(drained)
+				for range mailboxes {
+				}
+			}()
 			err = cl.List("", "*", mailboxes)
+			<-drained
 			if err != nil {
 				checkResult.Error = "listing mailboxes failed"
 				checkResult.Debug = err.Error()
-				response <- checkResult
-				return
+				return checkResult
 			}
 			checkResult.Status = true
 			checkResult.Debug = "mailbox listed successfully with creds " + username + ":" + password
-			response <- checkResult
-			return
+			return checkResult
 		}
 		checkResult.Status = true
 		checkResult.Debug = "smtp server responded to request (anonymous)"
-		response <- checkResult
-	}
-
-	c.Service.Run(teamID, teamIdentifier, roundID, resultsChan, definition)
+		return checkResult
+	})
 }
 
 func (c *Imap) Verify(box string, ip string, points int, timeout int, slapenalty int, slathreshold int) error {

@@ -3,13 +3,12 @@ package checks
 import (
 	"bytes"
 	"context"
-	"log/slog"
-	"math/rand"
+	"math/rand/v2"
+	"net"
 	"regexp"
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/masterzen/winrm"
 )
 
@@ -26,59 +25,48 @@ type winCommandData struct {
 	Output   string
 }
 
-func (c WinRM) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan chan Result) {
-	definition := func(teamID uint, teamIdentifier string, checkResult Result, response chan Result) {
+func (c WinRM) Run(ctx context.Context, teamID uint, teamIdentifier string, roundID uint) Result {
+	return c.Service.run(ctx, teamID, teamIdentifier, roundID, func(checkResult Result) Result {
 		username, password, err := c.getCreds(teamID)
 		if err != nil {
 			checkResult.Error = "error getting creds"
 			checkResult.Debug = err.Error()
-			response <- checkResult
-			return
+			return checkResult
 		}
 
 		params := *winrm.DefaultParameters
 		params.TransportDecorator = func() winrm.Transporter {
-			return &winrm.ClientNTLM{}
+			return winrm.NewClientNTLMWithDial(func(network, addr string) (net.Conn, error) {
+				return dialAttempt(ctx, network, addr)
+			})
 		}
 
-		// Run bad attempts if specified
-		for range c.BadAttempts {
-			endpoint := winrm.NewEndpoint(c.Target, c.Port, c.Encrypted, true, nil, nil, nil, time.Duration(c.Timeout)*time.Second)
-			if _, err := winrm.NewClientWithParameters(endpoint, username, uuid.New().String(), &params); err != nil {
-				slog.Error("failed bad winrm attempt", "error", err)
-			}
-		}
-
-		// Log in to WinRM
 		endpoint := winrm.NewEndpoint(c.Target, c.Port, c.Encrypted, true, nil, nil, nil, time.Duration(c.Timeout)*time.Second)
 		client, err := winrm.NewClientWithParameters(endpoint, username, password, &params)
 		if err != nil {
 			checkResult.Error = "error creating winrm client"
 			checkResult.Debug = err.Error()
-			response <- checkResult
-			return
+			return checkResult
 		}
 
 		// If any commands specified, run them; otherwise run a simple connectivity test
 		var powershellCmd string
 		if len(c.Command) > 0 {
-			r := c.Command[rand.Intn(len(c.Command))] // #nosec G404 -- non-crypto selection of command to test
+			r := c.Command[rand.IntN(len(c.Command))] // #nosec G404 -- non-crypto selection of command to test
 			powershellCmd = winrm.Powershell(r.Command)
 			bufOut := new(bytes.Buffer)
 			bufErr := new(bytes.Buffer)
-			_, err = client.RunWithContext(context.TODO(), powershellCmd, bufOut, bufErr)
+			_, err = client.RunWithContext(ctx, powershellCmd, bufOut, bufErr)
 			output := bufOut.Bytes()
 			errString := bufErr.String()
 			if err != nil {
 				checkResult.Error = "failed with creds " + username + ":" + password
 				checkResult.Debug = err.Error()
-				response <- checkResult
-				return
+				return checkResult
 			} else if errString != "" {
 				checkResult.Error = "command produced an error message"
 				checkResult.Debug = "error: " + errString
-				response <- checkResult
-				return
+				return checkResult
 			}
 			if r.Output != "" {
 				if r.UseRegex {
@@ -86,15 +74,13 @@ func (c WinRM) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan
 					if !re.Match(output) {
 						checkResult.Error = "command output didn't match regex"
 						checkResult.Debug = "command output'" + r.Command + "' didn't match regex '" + r.Output
-						response <- checkResult
-						return
+						return checkResult
 					}
 				} else {
 					if strings.TrimSpace(string(output)) != r.Output {
 						checkResult.Error = "command output didn't match string"
 						checkResult.Debug = "command output of '" + r.Command + "' didn't match string '" + r.Output
-						response <- checkResult
-						return
+						return checkResult
 					}
 				}
 			}
@@ -102,20 +88,17 @@ func (c WinRM) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan
 			powershellCmd = winrm.Powershell("hostname")
 			bufOut := new(bytes.Buffer)
 			bufErr := new(bytes.Buffer)
-			_, err = client.RunWithContext(context.TODO(), powershellCmd, bufOut, bufErr)
+			_, err = client.RunWithContext(ctx, powershellCmd, bufOut, bufErr)
 			if err != nil {
 				checkResult.Error = "connection test failed with creds " + username + ":" + password
 				checkResult.Debug = err.Error()
-				response <- checkResult
-				return
+				return checkResult
 			}
 		}
 		checkResult.Status = true
 		checkResult.Debug = "creds used were " + username + ":" + password
-		response <- checkResult
-	}
-
-	c.Service.Run(teamID, teamIdentifier, roundID, resultsChan, definition)
+		return checkResult
+	})
 }
 
 func (c *WinRM) Verify(box string, ip string, points int, timeout int, slapenalty int, slathreshold int) error {

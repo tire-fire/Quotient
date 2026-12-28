@@ -1,7 +1,9 @@
 package checks
 
 import (
+	"context"
 	"fmt"
+	"net"
 	"time"
 
 	"github.com/go-ping/ping"
@@ -14,16 +16,27 @@ type Ping struct {
 	Percent         int
 }
 
-func (c Ping) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan chan Result) {
-	definition := func(teamID uint, teamIdentifier string, checkResult Result, response chan Result) {
+func (c Ping) Run(ctx context.Context, teamID uint, teamIdentifier string, roundID uint) Result {
+	return c.Service.run(ctx, teamID, teamIdentifier, roundID, func(checkResult Result) Result {
 		// Create pinger
-		pinger, err := ping.NewPinger(c.Target)
+		addrs, err := net.DefaultResolver.LookupIPAddr(ctx, c.Target)
 		if err != nil {
 			checkResult.Error = "ping creation failed"
 			checkResult.Debug = err.Error()
-			response <- checkResult
-			return
+			return checkResult
 		}
+
+		addr := &addrs[0]
+		for i := range addrs {
+			if addrs[i].IP.To4() != nil {
+				addr = &addrs[i]
+				break
+			}
+		}
+		pinger := ping.New(c.Target)
+		pinger.SetIPAddr(addr)
+		stop := interruptOnCancel(ctx, pinger.Stop)
+		defer stop()
 
 		// Send ping
 		pinger.Count = c.Count
@@ -33,8 +46,7 @@ func (c Ping) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan 
 		if err != nil {
 			checkResult.Error = "ping failed"
 			checkResult.Debug = err.Error()
-			response <- checkResult
-			return
+			return checkResult
 		}
 
 		stats := pinger.Statistics()
@@ -43,22 +55,18 @@ func (c Ping) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan 
 			if stats.PacketLoss >= float64(c.Percent) {
 				checkResult.Error = "not enough pings succeeded"
 				checkResult.Debug = "ping failed: packet loss of " + fmt.Sprintf("%.0f", stats.PacketLoss) + "% higher than limit of " + fmt.Sprintf("%d", c.Percent) + "%"
-				response <- checkResult
-				return
+				return checkResult
 			}
 			// Check for failure
 		} else if stats.PacketsRecv != c.Count {
 			checkResult.Error = "not all pings succeeded"
 			checkResult.Debug = "packet loss of " + fmt.Sprintf("%f", stats.PacketLoss)
-			response <- checkResult
-			return
+			return checkResult
 		}
 
 		checkResult.Status = true
-		response <- checkResult
-	}
-
-	c.Service.Run(teamID, teamIdentifier, roundID, resultsChan, definition)
+		return checkResult
+	})
 }
 
 func (c *Ping) Verify(box string, ip string, points int, timeout int, slapenalty int, slathreshold int) error {

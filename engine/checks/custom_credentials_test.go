@@ -3,7 +3,7 @@ package checks
 import (
 	"strings"
 	"testing"
-	"time"
+
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -20,16 +20,9 @@ func runCustom(t *testing.T, credlists []string, creds []TaskCredential, command
 	}
 	check.SetTaskCredentials(creds)
 
-	resultsChan := make(chan Result, 1)
-	check.Run(1, "01", 1, resultsChan)
-	select {
-	case result := <-resultsChan:
-		_, out, _ := strings.Cut(result.Debug, " in ")
-		return strings.TrimSpace(out), result
-	case <-time.After(10 * time.Second):
-		t.Fatal("check timed out")
-		return "", Result{}
-	}
+	result := runForTest(t, check)
+	_, out, _ := strings.Cut(result.Debug, " in ")
+	return strings.TrimSpace(out), result
 }
 
 func TestCustomPlainCredentialsNeverComeFromANamedCredlist(t *testing.T) {

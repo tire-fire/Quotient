@@ -1,18 +1,17 @@
 package checks
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
-	"fmt"
 	"io"
 	"log/slog"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strconv"
-	"strings"
-	"time"
 
 	"github.com/corpix/uarand"
 )
@@ -45,68 +44,47 @@ func randomAcceptLanguage() string {
 	return webAcceptLanguages[rand.IntN(len(webAcceptLanguages))] // #nosec G404 -- non-crypto selection of header value
 }
 
-func (c Web) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan chan Result) {
-	definition := func(teamID uint, teamIdentifier string, checkResult Result, response chan Result) {
+func (c Web) Run(ctx context.Context, teamID uint, teamIdentifier string, roundID uint) Result {
+	return c.Service.run(ctx, teamID, teamIdentifier, roundID, func(checkResult Result) Result {
 		u := c.Url[rand.IntN(len(c.Url))] // #nosec G404 -- non-crypto selection of URL to test
 
 		// random user agent
 		ua := uarand.GetRandom()
 
 		tr := &http.Transport{
-			MaxIdleConns:      1,
-			IdleConnTimeout:   time.Duration(c.Timeout) * time.Second, // address this
+			DialContext: func(_ context.Context, network, addr string) (net.Conn, error) {
+				return dialAttempt(ctx, network, addr)
+			},
 			DisableKeepAlives: true,
 			TLSClientConfig: &tls.Config{
 				InsecureSkipVerify: true, // #nosec G402 -- competition services may use self-signed certs
 			},
 		}
-		// Set client timeout to slightly less than check timeout to get better error messages
-		clientTimeout := time.Duration(c.Timeout) * time.Second
-		client := &http.Client{
-			Transport: tr,
-			Timeout:   clientTimeout,
-		}
+		client := &http.Client{Transport: tr}
 
-		requestURL := fmt.Sprintf("%s://%s:%d%s", c.Scheme, c.Target, c.Port, u.Path)
+		requestURL := c.Scheme + "://" + checkAddress(c.Target, c.Port) + u.Path
 		parsedURL, err := url.Parse(requestURL)
 		if err != nil || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") {
 			checkResult.Error = "invalid request URL"
 			checkResult.Debug = "URL failed validation: " + requestURL
-			response <- checkResult
-			return
+			return checkResult
 		}
-		req, err := http.NewRequest("GET", parsedURL.String(), nil)
+		req, err := http.NewRequestWithContext(ctx, "GET", parsedURL.String(), nil)
 		if err != nil {
 			checkResult.Error = "error creating web request"
 			checkResult.Debug = err.Error()
-			response <- checkResult
-			return
+			return checkResult
 		}
 
 		req.Header.Set("User-Agent", ua)
 		req.Header.Set("Accept", webAccept)
 		req.Header.Set("Accept-Language", randomAcceptLanguage())
 
-		// Store request info for timeout debugging
-		checkResult.Debug = fmt.Sprintf("Attempting GET %s", requestURL)
-
 		resp, err := client.Do(req) // #nosec G704 -- URL is validated above; target comes from admin-controlled event.conf
 		if err != nil {
 			checkResult.Error = "web request errored out"
-			if strings.Contains(err.Error(), "Client.Timeout exceeded") {
-				checkResult.Debug = fmt.Sprintf("HTTP request to %s timed out after %v (TCP connection may have succeeded but server did not respond)", requestURL, clientTimeout)
-			} else {
-				checkResult.Debug = err.Error() + " for url " + u.Path
-			}
-			response <- checkResult
-			return
-		}
-
-		if u.Status != 0 && resp.StatusCode != u.Status {
-			checkResult.Error = "status returned by webserver was incorrect"
-			checkResult.Debug = "status was " + strconv.Itoa(resp.StatusCode) + " wanted " + strconv.Itoa(u.Status) + " for url " + u.Path
-			response <- checkResult
-			return
+			checkResult.Debug = err.Error() + " for url " + u.Path
+			return checkResult
 		}
 
 		defer func() {
@@ -114,12 +92,17 @@ func (c Web) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan c
 				slog.Error("failed to close http response body", "error", err)
 			}
 		}()
+		if u.Status != 0 && resp.StatusCode != u.Status {
+			checkResult.Error = "status returned by webserver was incorrect"
+			checkResult.Debug = "status was " + strconv.Itoa(resp.StatusCode) + " wanted " + strconv.Itoa(u.Status) + " for url " + u.Path
+			return checkResult
+		}
+
 		body, err := io.ReadAll(resp.Body)
 		if err != nil {
 			checkResult.Error = "error reading page content"
 			checkResult.Debug = "error was '" + err.Error() + "' for url " + u.Path
-			response <- checkResult
-			return
+			return checkResult
 		}
 
 		if u.Regex != "" {
@@ -127,28 +110,23 @@ func (c Web) Run(teamID uint, teamIdentifier string, roundID uint, resultsChan c
 			if err != nil {
 				checkResult.Error = "error compiling regex to match for web page"
 				checkResult.Debug = err.Error()
-				response <- checkResult
-				return
+				return checkResult
 			}
 			reFind := re.Find(body)
 			if reFind == nil {
 				checkResult.Error = "didn't find regex on page"
 				checkResult.Debug = "couldn't find regex \"" + u.Regex + "\" for " + u.Path
-				response <- checkResult
-				return
+				return checkResult
 			} else {
 				checkResult.Status = true
 				checkResult.Debug = "matched regex \"" + u.Regex + "\" for " + u.Path
-				response <- checkResult
-				return
+				return checkResult
 			}
 		}
 
 		checkResult.Status = true
-		response <- checkResult
-	}
-
-	c.Service.Run(teamID, teamIdentifier, roundID, resultsChan, definition)
+		return checkResult
+	})
 }
 
 func (c *Web) Verify(box string, ip string, points int, timeout int, slapenalty int, slathreshold int) error {

@@ -192,17 +192,10 @@ func TestWebCheckRun(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			resultsChan := make(chan Result, 1)
-			tt.check.Run(1, "01", 1, resultsChan)
-
-			select {
-			case result := <-resultsChan:
-				assert.Equal(t, tt.expectedStatus, result.Status)
-				if tt.expectedError != "" {
-					assert.Contains(t, result.Error, tt.expectedError)
-				}
-			case <-time.After(10 * time.Second):
-				t.Fatal("Check timed out")
+			result := runForTest(t, tt.check)
+			assert.Equal(t, tt.expectedStatus, result.Status)
+			if tt.expectedError != "" {
+				assert.Contains(t, result.Error, tt.expectedError)
 			}
 		})
 	}
@@ -366,15 +359,8 @@ func TestDnsCheckRun(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			resultsChan := make(chan Result, 1)
-			tt.check.Run(1, "01", 1, resultsChan)
-
-			select {
-			case result := <-resultsChan:
-				assert.Equal(t, tt.expectedStatus, result.Status)
-			case <-time.After(10 * time.Second):
-				t.Fatal("Check timed out")
-			}
+			result := runForTest(t, tt.check)
+			assert.Equal(t, tt.expectedStatus, result.Status)
 		})
 	}
 }
